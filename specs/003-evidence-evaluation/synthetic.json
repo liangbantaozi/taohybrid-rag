@@ -1,0 +1,77 @@
+{
+  "topK": 3,
+  "questions": [
+    {
+      "id": "exact-01",
+      "stratum": "exact",
+      "answerable": true,
+      "required": [["0123456789abcdef0123456789abcdef",7]],
+      "retrieved": {
+        "bm25": [["0123456789abcdef0123456789abcdef",7]],
+        "vector": [["0123456789abcdef0123456789abcdee",7],["0123456789abcdef0123456789abcdef",8]],
+        "hybrid": [["0123456789abcdef0123456789abcdef",8],["0123456789abcdef0123456789abcdef",7]]
+      },
+      "decisions": {"direct":"answer","rewrite":"answer","rewrite_abstain":"answer"}
+    },
+    {
+      "id": "exact-02",
+      "stratum": "exact",
+      "answerable": true,
+      "required": [["0123456789abcdef0123456789abcdee",7]],
+      "retrieved": {
+        "bm25": [["0123456789abcdef0123456789abcdee",7]],
+        "vector": [["0123456789abcdef0123456789abcdee",7]],
+        "hybrid": [["0123456789abcdef0123456789abcdee",7]]
+      },
+      "decisions": {"direct":"answer","rewrite":"answer","rewrite_abstain":"answer"}
+    },
+    {
+      "id": "paraphrase-01",
+      "stratum": "paraphrase",
+      "answerable": true,
+      "required": [["fedcba9876543210fedcba9876543210",12]],
+      "retrieved": {
+        "bm25": [["fedcba9876543210fedcba9876543210",13],["0123456789abcdef0123456789abcdee",7]],
+        "vector": [["fedcba9876543210fedcba9876543210",12]],
+        "hybrid": [["fedcba9876543210fedcba9876543210",13],["fedcba9876543210fedcba9876543210",12]]
+      },
+      "decisions": {"direct":"abstain","rewrite":"answer","rewrite_abstain":"answer"}
+    },
+    {
+      "id": "paraphrase-02",
+      "stratum": "paraphrase",
+      "answerable": false,
+      "required": [],
+      "retrieved": {
+        "bm25": [["fedcba9876543210fedcba9876543210",13]],
+        "vector": [["fedcba9876543210fedcba9876543210",12],["0123456789abcdef0123456789abcdee",7]],
+        "hybrid": []
+      },
+      "decisions": {"direct":"answer","rewrite":"answer","rewrite_abstain":"abstain"}
+    },
+    {
+      "id": "multi-hop-01",
+      "stratum": "multi_hop",
+      "answerable": true,
+      "required": [["0123456789abcdef0123456789abcdef",4],["fedcba9876543210fedcba9876543211",2]],
+      "retrieved": {
+        "bm25": [["0123456789abcdef0123456789abcdef",4],["0123456789abcdef0123456789abcdef",4],["0123456789abcdef0123456789abcdee",2],["fedcba9876543210fedcba9876543211",2]],
+        "vector": [["fedcba9876543210fedcba9876543211",2],["0123456789abcdef0123456789abcdef",4]],
+        "hybrid": [["0123456789abcdef0123456789abcdef",4],["0123456789abcdef0123456789abcdef",4],["fedcba9876543210fedcba9876543211",2]]
+      },
+      "decisions": {"direct":"answer","rewrite":"answer","rewrite_abstain":"answer"}
+    },
+    {
+      "id": "multi-hop-02",
+      "stratum": "multi_hop",
+      "answerable": true,
+      "required": [["fedcba9876543210fedcba9876543210",5],["fedcba9876543210fedcba9876543211",5],["0123456789abcdef0123456789abcdee",2]],
+      "retrieved": {
+        "bm25": [["fedcba9876543210fedcba9876543210",5],["0123456789abcdef0123456789abcdee",5]],
+        "vector": [["fedcba9876543210fedcba9876543211",2],["0123456789abcdef0123456789abcdee",7]],
+        "hybrid": [["fedcba9876543210fedcba9876543211",5],["fedcba9876543210fedcba9876543211",5],["fedcba9876543210fedcba9876543211",2],["0123456789abcdef0123456789abcdee",2],["fedcba9876543210fedcba9876543210",5]]
+      },
+      "decisions": {"direct":"answer","rewrite":"answer","rewrite_abstain":"abstain"}
+    }
+  ]
+}
