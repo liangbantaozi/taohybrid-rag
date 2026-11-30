@@ -26,7 +26,8 @@ const chunkId = ref<number | null>(null);
 const referenceNumber = ref<number | undefined>(undefined);
 const sessionId = ref('');
 const previewKey = computed(() => String(route.query.previewKey || ''));
-const hasPreviewTarget = computed(() => Boolean(fileName.value || fileMd5.value));
+const previewVerified = ref(false);
+const evidenceVerified = ref(false);
 
 function readOptionalNumber(value: unknown) {
   const parsed = Number.parseInt(String(value || ''), 10);
@@ -78,50 +79,81 @@ function syncFromStorage() {
   }
 }
 
-async function loadReferenceDetail() {
-  syncFallbackFromQuery();
-  const restoredFromStorage = syncFromStorage();
-  loadError.value = '';
+function syncFromDetail(data: Api.Document.ReferenceDetailResponse) {
+  fileName.value = data.fileName || fileName.value;
+  fileMd5.value = data.fileMd5 || fileMd5.value;
+  pageNumber.value = data.pageNumber || pageNumber.value;
+  anchorText.value = data.anchorText || anchorText.value;
+  retrievalMode.value = data.retrievalMode ?? null;
+  retrievalLabel.value = data.retrievalLabel || '';
+  retrievalQuery.value = data.retrievalQuery || '';
+  evidenceSnippet.value = data.evidenceSnippet || '';
+  matchedChunkText.value = data.matchedChunkText || '';
+  score.value = data.score ?? null;
+  chunkId.value = data.chunkId ?? null;
+}
 
-  if (restoredFromStorage && (fileMd5.value || matchedChunkText.value || evidenceSnippet.value)) {
+async function verifyDocumentPreview(isCurrent: () => boolean) {
+  const expectedMd5 = fileMd5.value;
+  const { error, data } = await request<{ fileName: string; fileMd5: string }>({
+    url: '/documents/preview',
+    params: {
+      fileName: fileName.value,
+      fileMd5: expectedMd5 || undefined,
+      pageNumber: expectedMd5 ? pageNumber.value : undefined
+    }
+  });
+
+  if (!isCurrent()) return;
+
+  if (error || !data?.fileName || !data.fileMd5 || (expectedMd5 && data.fileMd5 !== expectedMd5)) {
+    loadError.value = '无法验证当前账号是否有权查看此引用';
     return;
   }
 
-  if (!sessionId.value || !referenceNumber.value) {
-    return;
-  }
+  fileName.value = data.fileName;
+  fileMd5.value = data.fileMd5;
+  evidenceVerified.value = Boolean(expectedMd5);
+  previewVerified.value = true;
+}
 
+async function loadReferenceDetail(isCurrent: () => boolean) {
+  previewVerified.value = false;
+  evidenceVerified.value = false;
   loading.value = true;
+  loadError.value = '';
+  retrievalMode.value = null;
+  retrievalLabel.value = '';
+  evidenceSnippet.value = '';
+  matchedChunkText.value = '';
+  score.value = null;
+  chunkId.value = null;
 
   try {
-    const { error, data } = await request<Api.Document.ReferenceDetailResponse>({
-      url: 'documents/reference-detail',
-      params: {
-        sessionId: sessionId.value,
-        referenceNumber: String(referenceNumber.value)
-      }
-    });
+    syncFallbackFromQuery();
+    const restoredFromStorage = syncFromStorage();
 
-    if (error || !data) {
-      loadError.value = error?.message || '引用详情加载失败';
-      return;
+    if (!(restoredFromStorage && fileMd5.value) && sessionId.value && referenceNumber.value) {
+      const { error, data } = await request<Api.Document.ReferenceDetailResponse>({
+        url: 'documents/reference-detail',
+        params: {
+          sessionId: sessionId.value,
+          referenceNumber: String(referenceNumber.value)
+        }
+      });
+
+      if (!isCurrent()) return;
+
+      if (!error && data) syncFromDetail(data);
     }
 
-    fileName.value = data.fileName || fileName.value;
-    fileMd5.value = data.fileMd5 || fileMd5.value;
-    pageNumber.value = data.pageNumber || pageNumber.value;
-    anchorText.value = data.anchorText || anchorText.value;
-    retrievalMode.value = data.retrievalMode ?? null;
-    retrievalLabel.value = data.retrievalLabel || '';
-    retrievalQuery.value = data.retrievalQuery || '';
-    evidenceSnippet.value = data.evidenceSnippet || '';
-    matchedChunkText.value = data.matchedChunkText || '';
-    score.value = data.score ?? null;
-    chunkId.value = data.chunkId ?? null;
-  } catch (error: any) {
-    loadError.value = error?.message || '引用详情加载失败';
+    if (!fileName.value && !fileMd5.value) return;
+
+    await verifyDocumentPreview(isCurrent);
+  } catch {
+    if (isCurrent()) loadError.value = '无法验证当前账号是否有权查看此引用';
   } finally {
-    loading.value = false;
+    if (isCurrent()) loading.value = false;
   }
 }
 
@@ -136,8 +168,12 @@ function handleBack() {
 
 watch(
   () => route.query,
-  () => {
-    void loadReferenceDetail();
+  (_, __, onCleanup) => {
+    let current = true;
+    onCleanup(() => {
+      current = false;
+    });
+    return loadReferenceDetail(() => current);
   },
   { immediate: true }
 );
@@ -145,31 +181,28 @@ watch(
 
 <template>
   <div class="flex-col gap-4">
-    <div v-if="loading && !hasPreviewTarget" class="preview-page-state">
+    <div v-if="loading" class="preview-page-state">
       <NSpin size="large" />
       <span>正在加载引用详情...</span>
     </div>
 
-    <div v-else-if="!hasPreviewTarget" class="preview-page-empty">
+    <div v-else-if="!previewVerified" class="preview-page-empty">
       <NEmpty :description="loadError || '没有拿到可预览的引用信息'" />
     </div>
 
     <div v-else class="preview-page-shell">
-      <div v-if="loadError && !previewKey" class="preview-page-tip">
-        {{ loadError }}
-      </div>
       <FilePreview
         :file-name="fileName"
         :file-md5="fileMd5 || undefined"
-        :page-number="pageNumber"
-        :anchor-text="anchorText"
-        :retrieval-mode="retrievalMode"
-        :retrieval-label="retrievalLabel"
-        :retrieval-query="retrievalQuery"
-        :evidence-snippet="evidenceSnippet"
-        :matched-chunk-text="matchedChunkText"
-        :score="score"
-        :chunk-id="chunkId"
+        :page-number="evidenceVerified ? pageNumber : undefined"
+        :anchor-text="evidenceVerified ? anchorText : ''"
+        :retrieval-mode="evidenceVerified ? retrievalMode : null"
+        :retrieval-label="evidenceVerified ? retrievalLabel : ''"
+        :retrieval-query="evidenceVerified ? retrievalQuery : ''"
+        :evidence-snippet="evidenceVerified ? evidenceSnippet : ''"
+        :matched-chunk-text="evidenceVerified ? matchedChunkText : ''"
+        :score="evidenceVerified ? score : null"
+        :chunk-id="evidenceVerified ? chunkId : null"
         :visible="true"
         @close="handleBack"
       />
@@ -188,9 +221,5 @@ watch(
 
 .preview-page-shell {
   @apply flex min-h-0 flex-col gap-3;
-}
-
-.preview-page-tip {
-  @apply rounded-12px border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-700;
 }
 </style>

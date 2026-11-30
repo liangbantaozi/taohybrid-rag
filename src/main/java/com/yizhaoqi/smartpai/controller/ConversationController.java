@@ -52,14 +52,11 @@ public class ConversationController {
             List<Map<String, Object>> messages;
 
             if (conversationId != null && !conversationId.isBlank()) {
-                messages = conversationService.getMessagesByConversationId(conversationId);
+                messages = conversationService.getMessagesByConversationId(conversationId, username);
             } else {
                 LocalDateTime startDateTime = parseStartDate(start_date);
                 LocalDateTime endDateTime = parseEndDate(end_date);
-                messages = conversationService.toMessageHistory(
-                        conversationService.getConversations(username, startDateTime, endDateTime),
-                        false
-                );
+                messages = conversationService.getMessageHistory(username, startDateTime, endDateTime);
             }
 
             LogUtils.logBusiness("GET_CONVERSATIONS", username, "持久化历史查询完成，共 %d 条消息", messages.size());

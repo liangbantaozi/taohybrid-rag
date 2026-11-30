@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.exception.CustomException;
 import com.yizhaoqi.smartpai.model.Conversation;
 import com.yizhaoqi.smartpai.model.ConversationSession;
+import com.yizhaoqi.smartpai.model.FileUpload;
 import com.yizhaoqi.smartpai.model.User;
 import com.yizhaoqi.smartpai.repository.ConversationRepository;
 import com.yizhaoqi.smartpai.repository.ConversationSessionRepository;
+import com.yizhaoqi.smartpai.repository.FileUploadRepository;
 import com.yizhaoqi.smartpai.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,7 +28,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Service
 public class ConversationService {
@@ -48,6 +52,12 @@ public class ConversationService {
 
     @Autowired
     private RedisTemplate<String, String> redisTemplate;
+
+    @Autowired
+    private FileUploadRepository fileUploadRepository;
+
+    @Autowired
+    private OrgTagCacheService orgTagCacheService;
 
     public void recordConversation(String username, String question, String answer) {
         User user = userRepository.findByUsername(username)
@@ -194,29 +204,45 @@ public class ConversationService {
 
     // ---- Message queries ----
 
-    public List<Map<String, Object>> getMessagesByConversationId(String conversationId) {
-        List<Conversation> conversations = conversationRepository.findByConversationIdOrderByTimestampAsc(conversationId);
-        return toMessageHistory(conversations, false);
+    public List<Map<String, Object>> getMessagesByConversationId(String conversationId, String username) {
+        User viewer = findViewer(username);
+        List<Conversation> conversations = conversationRepository.findByConversationIdOrderByTimestampAsc(conversationId)
+                .stream()
+                .filter(conversation -> viewer.getId().equals(conversation.getUser().getId()))
+                .toList();
+        return toViewerHistory(conversations, viewer);
+    }
+
+    public List<Map<String, Object>> getMessageHistory(String username, LocalDateTime startDate, LocalDateTime endDate) {
+        User viewer = findViewer(username);
+        return toViewerHistory(getConversations(viewer, startDate, endDate), viewer);
     }
 
     public List<Conversation> getConversations(String username, LocalDateTime startDate, LocalDateTime endDate) {
-        User user = userRepository.findByUsername(username)
-                .orElseThrow(() -> new CustomException("User not found", HttpStatus.NOT_FOUND));
+        return getConversations(findViewer(username), startDate, endDate);
+    }
 
-        if (user.getRole() == User.Role.ADMIN && "all".equals(username)) {
+    private List<Conversation> getConversations(User user, LocalDateTime startDate, LocalDateTime endDate) {
+        if (user.getRole() == User.Role.ADMIN && "all".equals(user.getUsername())) {
             if (startDate != null && endDate != null) {
                 return conversationRepository.findByTimestampBetweenOrderByTimestampAsc(startDate, endDate);
             } else {
                 return conversationRepository.findAllByOrderByTimestampAsc();
             }
-        } else {
-            if (startDate != null && endDate != null) {
-                return conversationRepository.findByUserIdAndTimestampBetweenOrderByTimestampAsc(
-                        user.getId(), startDate, endDate);
-            } else {
-                return conversationRepository.findByUserIdOrderByTimestampAsc(user.getId());
-            }
         }
+        return getUserConversations(user, startDate, endDate);
+    }
+
+    private User findViewer(String username) {
+        return userRepository.findByUsername(username)
+                .orElseThrow(() -> new CustomException("User not found", HttpStatus.NOT_FOUND));
+    }
+
+    private List<Conversation> getUserConversations(User user, LocalDateTime startDate, LocalDateTime endDate) {
+        if (startDate != null && endDate != null) {
+            return conversationRepository.findByUserIdAndTimestampBetweenOrderByTimestampAsc(user.getId(), startDate, endDate);
+        }
+        return conversationRepository.findByUserIdOrderByTimestampAsc(user.getId());
     }
 
     public List<Conversation> getAllConversations(String adminUsername, String targetUsername,
@@ -247,7 +273,29 @@ public class ConversationService {
         }
     }
 
+    private List<Map<String, Object>> toViewerHistory(List<Conversation> conversations, User viewer) {
+        Set<String> visibleFileIds = Set.of();
+        if (conversations.stream().anyMatch(conversation -> conversation.getReferenceMappingsJson() != null)) {
+            try {
+                String viewerId = viewer.getId().toString();
+                List<String> orgTags = orgTagCacheService.getUserEffectiveOrgTags(viewer.getUsername());
+                List<FileUpload> files = orgTags.isEmpty()
+                        ? fileUploadRepository.findByUserIdOrIsPublicTrue(viewerId)
+                        : fileUploadRepository.findAccessibleFilesWithTags(viewerId, orgTags);
+                visibleFileIds = files.stream().map(FileUpload::getFileMd5).collect(Collectors.toSet());
+            } catch (RuntimeException e) {
+                logger.warn("查询历史引用权限失败，仅返回历史问答正文");
+            }
+        }
+        return toMessageHistory(conversations, false, visibleFileIds);
+    }
+
     public List<Map<String, Object>> toMessageHistory(List<Conversation> conversations, boolean includeUsername) {
+        return toMessageHistory(conversations, includeUsername, null);
+    }
+
+    private List<Map<String, Object>> toMessageHistory(List<Conversation> conversations, boolean includeUsername,
+                                                       Set<String> visibleFileIds) {
         List<Map<String, Object>> messages = new ArrayList<>();
 
         conversations.stream()
@@ -275,7 +323,7 @@ public class ConversationService {
                             conversation.getAnswer(),
                             timestamp,
                             messageConversationId,
-                            parseReferenceMappings(conversation.getReferenceMappingsJson()),
+                            visibleReferenceMappings(conversation.getReferenceMappingsJson(), visibleFileIds),
                             includeUsername ? conversation.getUser().getUsername() : null
                     ));
                 });
@@ -314,6 +362,23 @@ public class ConversationService {
             logger.warn("序列化引用映射失败，将跳过持久化引用详情", e);
             return null;
         }
+    }
+
+    private Map<String, Map<String, Object>> visibleReferenceMappings(String json, Set<String> visibleFileIds) {
+        if (visibleFileIds != null && visibleFileIds.isEmpty()) {
+            return null;
+        }
+        Map<String, Map<String, Object>> mappings = parseReferenceMappings(json);
+        if (mappings == null || visibleFileIds == null) {
+            return mappings;
+        }
+        Map<String, Map<String, Object>> visible = new LinkedHashMap<>();
+        mappings.forEach((number, detail) -> {
+            if (detail != null && detail.get("fileMd5") instanceof String fileId && visibleFileIds.contains(fileId)) {
+                visible.put(number, detail);
+            }
+        });
+        return visible;
     }
 
     private Map<String, Map<String, Object>> parseReferenceMappings(String referenceMappingsJson) {
