@@ -114,3 +114,29 @@ CLI 输出与独立手算一致。零分母输出 null，重复题号拒绝。�
   - 跨用户在线登录检索隔离：配置中无普通用户明文密码，本轮未伪造令牌或改动用户表；已核实合成文档权限字段严格落标 `userId=1, orgTag=admin, isPublic=false`（离线 `HybridSearchAccessControlTest` 7/7 已通过），如需在线跨用户复测待用户提供普通账号登录或授权新建临时测试账号。
   - 5 项 `@EnabledIfSystemProperty` 门控真实 ES 用例（`DocumentFreshnessIndexTest` 3 项、`HybridSearchAccessControlTest` 2 项）：硬编码依赖无认证独立集群 `taohybrid-sdd001-local`（及 `19002` 隔离 MinIO），不适用于当前带认证的开发 ES（`localhost:9201`），本轮未运行（`001`/`002` 历史验收已跑过）。
   - `specs/003` 真实语料/模型与付费评测、私有评测材料 D 盘备份、四期可选 MMR、以及 1~5 期 `git commit`/`push` 继续待用户确认。
+
+### 2026-12-02 方案 A+B 真实 A/B 评测完成与主对话续接交接
+
+- **分支与提交**：主工作区 `D:\codextest\TaoHybridRAG`，分支 `main`，最新本地提交 `aa3352c`（`feat: complete chunking optimization phases 1-5 with parent-child retrieval and structured chunking`，35 个文件已提交，**尚未 `git push`**）。
+- **未提交 / 本地工作区文件**：
+  - 新增正式评测报告：`docs/chunking-ab-evaluation.md`（待用户确认提交）。
+  - 本文件更新：`specs/003-evidence-evaluation/STATUS.md`。
+  - 本地被 `.gitignore` 忽略：`docs/resume.md`（已有一版初稿，待用 A+B 真实数据扩充为 6 条终版）。
+  - 既有未跟踪目录：`.codex/`（保留，不提交）。
+- **前置数据清理（经用户审批执行方案 1，可逆）**：
+  - 将历史测试账号 `user_id=2` 重复上传的 9 份评测文档记录（MySQL `file_upload` 9 行、`document_vectors` 133 行、ES `02` 号文档 9 条）备份至 `.tmp/eval-ab/backup-user2-9docs.json` 后清理，保留 `user_id=1` 全部 10 份评测文档与 MinIO 原文件，解除三期单归属冲突拦截。
+- **方案 A+B 四阶段实测结果（详情见 `docs/chunking-ab-evaluation.md`，原始产物在 `.tmp/eval-ab/`，后端全程 0 `ERROR`/0 `WARN`）**：
+  - **分块与索引**：10 份语料由 `137` 旧块（ES 含 2 倍历史重复共 `270` 条）重索引升级为 `31 PARENT`（均值 `1,699` 字）+ `139 CHILD`（均值 `418` 字），ES 精确收敛为 `139` 条（`ES == CHILD` 10/10 对齐，`parentChunkId` 命中率 `0% -> 100%`），重索引耗时 `27.6s`、消耗 `27,568` Embedding Tokens。
+  - **检索 A/B（`userId=1`, `topK=5`）**：`HYBRID_RRF` 跃升双数据集最优（新分块 + 消除历史 ES 2 倍重复联合贡献）——`hard-v2`（45 题）`Hit@1` `75.56% -> 86.67%`（+11.11 pp）、`Recall@5` `97.78% -> 100.00%`、`StrictHit@5` `100%`（45/45）、`MRR@5` `0.8452 -> 0.9230`、`nDCG@5` `0.8674 -> 0.9352`；`v2`（35 题）`Hit@1` `77.14% -> 91.43%`、`MRR@5` `0.8400 -> 0.9571`、`nDCG@5` `0.8613 -> 0.9573`（耗时 `-35.8%`）。`VECTOR`（`hard-v2`）`Hit@1` +4.44 pp、`MRR@5` +0.0259、耗时 `-57.0%`。`BM25`/`HYBRID` 在同构 HTML（`06`/`07`）间有 `-2.22 ~ -4.44 pp` Top-1 互换，`Hit@3/Hit@5/Recall@5` 零退化。
+  - **父块扩展与延迟（`hard-v2` 45 题 `/api/v1/search/hybrid`）**：延迟 `P50` `368.1 -> 334.0ms`（-9.26%）、`P95` `735.9 -> 549.2ms`（-25.38%）；单条上下文 `+34.43%`（`1,156 -> 1,554` 字）、Top-5 总上下文 `+61.82%`（`2,774 -> 4,490` 字）。
+  - **端到端 DeepSeek 20 题冻结集（`.tmp/eval-ab/e2e-20-frozen.jsonl`，SHA-256 `4433084822fd1ae63c3d3604c0db1a0447f9b7fe1ba433663c55551e89fba85a`，15 难答 + 5 域内不可答）**：
+    - 质量零退化：15 可答题证据覆盖 `15/15`、MySQL 引用持久化一致 `15/15`、正文引用文件准确 `15/15`、事实 `PASS 15/15`、误拒 `0/15`；5 不可答题正确拒答 `5/5`、幻觉 `0/5`。
+    - 效率与长尾收敛：全部 20 题 `TTFT P95` `3,428 -> 2,790ms`（-18.6%）、`Total P95` `8,104 -> 7,359ms`（-9.2%）；15 可答题 `TTFT P50/P95` `-4.9%/-15.9%`、`Total P95` `-10.2%`；`search_knowledge` 单次耗时 `P50/P95` `-33.9%/-45.6%`，调用总次数 `34 -> 31`（3 轮补检清零，`X06` 3→1 轮）；纯 20 题 `LLM` 消耗 `140,903 -> 154,704`（+9.8%），`EMBEDDING` `661 -> 645`（-2.4%）。
+    - 暴露的边界改进点：`H21` 第 5 条触发 6,000 字硬上限截断为 1 字符；跨页父块 `referenceMappings` 仅存单页 `pageNumber` 缺 `pageStart~pageEnd` 区间；10 份评测语料均为 PDF/HTML 故 `section_title/section_path` 为 0。
+- **授权边界**：
+  - 用户已授权读取 `D:\codextest\模拟面试\简历信息\` 作为简历风格对齐参考（严禁将个人隐私写入仓库，未经确认不修改该目录文件）；
+  - 尚未授权 `git push` 或改动业务源码；执行多步骤变更前沿用「子 Agent 分阶段执行 + 主对话逐阶段审查」模式，严禁写入 C 盘。
+- **下一步明确动作**：
+  1. 用本次真实 A+B 数据回填并扩充本地 `docs/resume.md`（对标 6 条高密度 Agent 应用开发写法，脱敏），同时提供可直接用于校招简历的终版文案（彻底替换旧简历中查无出处的 `0.69->0.86` 和 `0.65`）；
+  2. 征询用户确认后提交 `docs/chunking-ab-evaluation.md` 与 `specs/003-evidence-evaluation/STATUS.md`（并确认是否 `git push`）；
+  3. 按用户意愿决定是否排期修复报告第 6 节暴露的两个小工程边界（6,000 字尾部最小保留阈值、跨页父块 `pageStart~pageEnd` 区间）或继续推进 GraphRAG 路由优化。
