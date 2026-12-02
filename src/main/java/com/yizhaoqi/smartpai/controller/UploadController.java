@@ -383,7 +383,7 @@ public class UploadController {
 
             ParseService.EmbeddingEstimate embeddingEstimate = null;
             try (io.minio.GetObjectResponse mergedFileStream = uploadService.getMergedFileStream(request.fileMd5())) {
-                embeddingEstimate = parseService.estimateEmbeddingUsage(mergedFileStream);
+                embeddingEstimate = parseService.estimateEmbeddingUsage(mergedFileStream, request.fileName());
                 fileUpload.setEstimatedEmbeddingTokens(embeddingEstimate.estimatedTokens());
                 fileUpload.setEstimatedChunkCount(embeddingEstimate.estimatedChunkCount());
                 fileUploadRepository.save(fileUpload);

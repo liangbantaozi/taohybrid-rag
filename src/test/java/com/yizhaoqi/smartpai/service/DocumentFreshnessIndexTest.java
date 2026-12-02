@@ -1,6 +1,11 @@
 package com.yizhaoqi.smartpai.service;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch.core.DeleteByQueryRequest;
+import co.elastic.clients.elasticsearch.core.DeleteByQueryResponse;
+import co.elastic.clients.elasticsearch.indices.ElasticsearchIndicesClient;
+import co.elastic.clients.elasticsearch.indices.RefreshRequest;
+import co.elastic.clients.elasticsearch.indices.RefreshResponse;
 import co.elastic.clients.json.jackson.JacksonJsonpMapper;
 import co.elastic.clients.transport.rest_client.RestClientTransport;
 import com.yizhaoqi.smartpai.client.EmbeddingClient;
@@ -22,11 +27,15 @@ import io.minio.MinioClient;
 import io.minio.PutObjectArgs;
 import io.minio.StatObjectArgs;
 import io.minio.errors.ErrorResponseException;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.TypedQuery;
 import okhttp3.Headers;
 import org.apache.http.HttpHost;
 import org.elasticsearch.client.RestClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
@@ -55,8 +64,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -64,13 +79,13 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@EnabledIfSystemProperty(named = "taohybrid.test.documentFreshness.enabled", matches = "true")
 class DocumentFreshnessIndexTest {
     private static final long USER_ID = 101L;
     private static final String INDEX_PREFIX = "synthetic-document-freshness-";
     private static final String QUERY = "synthetic freshness handbook policy version marker";
     private static final String OLD_TEXT = QUERY + " original";
     private static final String NEW_TEXT = QUERY + " replacement";
+    private static final long PARENT_ID = 728L;
     private static final String CONTROL_TEXT = QUERY + " control";
     private static final String TARGET_FILE = "synthetic-freshness-target";
     private static final String CONTROL_FILE = "synthetic-freshness-control";
@@ -82,6 +97,97 @@ class DocumentFreshnessIndexTest {
     private static final long TIMEOUT_MS = 15_000L;
 
     @Test
+    void reindexRejectsAmbiguousOwnersBeforeChangingTheIndex() throws Exception {
+        String userId = Long.toString(USER_ID);
+        ElasticsearchService indexing = mock(ElasticsearchService.class);
+        ReindexFixture fixture = reindexFixture(indexing, userId);
+        FileUpload otherOwner = new FileUpload();
+        otherOwner.setFileMd5(TARGET_FILE);
+        otherOwner.setUserId("102");
+        when(fixture.lockedUploads().getResultList()).thenReturn(List.of(fixture.upload(), otherOwner));
+
+        assertThrows(RuntimeException.class, () -> fixture.documents().reindexDocument(TARGET_FILE, userId));
+
+        assertEquals(FileUpload.VECTORIZATION_STATUS_PENDING, fixture.upload().getVectorizationStatus());
+        verifyNoInteractions(indexing, fixture.parser());
+    }
+
+    @Test
+    void reindexRetriesAfterFailedIndexCleanupWithoutParsingTheFailedAttempt() throws Exception {
+        String userId = Long.toString(USER_ID);
+        ElasticsearchService indexing = mock(ElasticsearchService.class);
+        ReindexFixture fixture = reindexFixture(indexing, userId);
+        doThrow(new IllegalStateException("Synthetic cleanup failure")).doNothing()
+                .when(indexing).deleteByFileMd5(TARGET_FILE);
+
+        assertThrows(RuntimeException.class, () -> fixture.documents().reindexDocument(TARGET_FILE, userId));
+
+        assertFalse(FileUpload.VECTORIZATION_STATUS_COMPLETED.equals(fixture.upload().getVectorizationStatus()));
+        verifyNoInteractions(fixture.parser());
+
+        var result = fixture.documents().reindexDocument(TARGET_FILE, userId);
+
+        assertEquals(1, result.actualChunkCount());
+        assertEquals(FileUpload.VECTORIZATION_STATUS_COMPLETED, fixture.upload().getVectorizationStatus());
+        verify(indexing, times(2)).deleteByFileMd5(TARGET_FILE);
+        ArgumentCaptor<List<EsDocument>> indexed = ArgumentCaptor.forClass(List.class);
+        verify(indexing).bulkIndex(indexed.capture());
+        assertEquals(1, indexed.getValue().size());
+        EsDocument child = indexed.getValue().get(0);
+        assertEquals(PARENT_ID, child.getParentChunkId());
+        assertEquals(1, child.getChunkId());
+        assertEquals(NEW_TEXT, child.getTextContent());
+    }
+
+    @Test
+    void reindexCleansPartialBulkFailureBeforeSuccessfulRetry() throws Exception {
+        String userId = Long.toString(USER_ID);
+        ElasticsearchService indexing = mock(ElasticsearchService.class);
+        ReindexFixture fixture = reindexFixture(indexing, userId);
+        doThrow(new IllegalStateException("Synthetic partial bulk failure")).doNothing()
+                .when(indexing).bulkIndex(any());
+
+        assertThrows(RuntimeException.class, () -> fixture.documents().reindexDocument(TARGET_FILE, userId));
+
+        assertFalse(FileUpload.VECTORIZATION_STATUS_COMPLETED.equals(fixture.upload().getVectorizationStatus()));
+        var indexCalls = inOrder(indexing);
+        indexCalls.verify(indexing).deleteByFileMd5(TARGET_FILE);
+        indexCalls.verify(indexing).bulkIndex(any());
+        indexCalls.verify(indexing).deleteByFileMd5(TARGET_FILE);
+
+        var result = fixture.documents().reindexDocument(TARGET_FILE, userId);
+        assertEquals(1, result.actualChunkCount());
+        assertEquals(FileUpload.VECTORIZATION_STATUS_COMPLETED, fixture.upload().getVectorizationStatus());
+        verify(indexing, times(3)).deleteByFileMd5(TARGET_FILE);
+        verify(indexing, times(2)).bulkIndex(any());
+    }
+
+    @Test
+    void rejectsDeleteByQueryVersionConflictAndRefreshesBeforeRetryCleanup() throws Exception {
+        ElasticsearchClient client = mock(ElasticsearchClient.class);
+        ElasticsearchIndicesClient indices = mock(ElasticsearchIndicesClient.class);
+        when(client.indices()).thenReturn(indices);
+        when(indices.refresh(any(RefreshRequest.class))).thenReturn(RefreshResponse.of(r ->
+                r.shards(s -> s.total(1).successful(1).failed(0))));
+        when(client.deleteByQuery(any(DeleteByQueryRequest.class)))
+                .thenReturn(DeleteByQueryResponse.of(r -> r.versionConflicts(1L)));
+
+        ElasticsearchService indexing = new ElasticsearchService();
+        ReflectionTestUtils.setField(indexing, "esClient", client);
+        ReflectionTestUtils.setField(indexing, "knowledgeIndexName", INDEX_PREFIX + "unit");
+
+        var failure = assertThrows(RuntimeException.class, () -> indexing.deleteByFileMd5(TARGET_FILE));
+        assertEquals("Elasticsearch 未完成文档清理", failure.getCause().getMessage());
+        var order = inOrder(indices, client);
+        var request = ArgumentCaptor.forClass(DeleteByQueryRequest.class);
+        order.verify(indices).refresh(any(RefreshRequest.class));
+        order.verify(client).deleteByQuery(request.capture());
+        assertTrue(request.getValue().refresh());
+        assertEquals(TARGET_FILE, request.getValue().query().term().value().stringValue());
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "taohybrid.test.documentFreshness.enabled", matches = "true")
     void measuresBm25VisibilityAfterChunkReplacementAndDeletion() throws Exception {
         String index = INDEX_PREFIX + UUID.randomUUID();
         try (RestClientTransport transport = openTransport()) {
@@ -113,6 +219,7 @@ class DocumentFreshnessIndexTest {
     }
 
     @Test
+    @EnabledIfSystemProperty(named = "taohybrid.test.documentFreshness.enabled", matches = "true")
     @EnabledIfSystemProperty(named = "taohybrid.test.documentFreshness.reindex.enabled", matches = "true")
     void measuresBm25VisibilityAfterHttpReindex() throws Exception {
         String index = INDEX_PREFIX + UUID.randomUUID();
@@ -153,6 +260,14 @@ class DocumentFreshnessIndexTest {
             }
 
             assertEquals(List.of(NEW_TEXT), targetTexts(search(search)));
+            var indexedHits = client.search(requestBuilder -> requestBuilder.index(index)
+                    .query(query -> query.term(term -> term.field("fileMd5").value(TARGET_FILE))), EsDocument.class)
+                    .hits().hits();
+            assertEquals(1, indexedHits.size());
+            EsDocument indexedChild = indexedHits.get(0).source();
+            assertNotNull(indexedChild);
+            assertEquals(1, indexedChild.getChunkId());
+            assertEquals(PARENT_ID, indexedChild.getParentChunkId());
             assertEquals(1L, indexing.countByFileMd5(TARGET_FILE));
             assertEquals(1L, indexing.countByFileMd5(CONTROL_FILE));
             System.out.printf("document_freshness_index event=reindex_http_completed status=200 vectorization_status=%s%n",
@@ -161,6 +276,7 @@ class DocumentFreshnessIndexTest {
     }
 
     @Test
+    @EnabledIfSystemProperty(named = "taohybrid.test.documentFreshness.enabled", matches = "true")
     @EnabledIfSystemProperty(named = "taohybrid.test.documentFreshness.delete.enabled", matches = "true")
     void measuresHttpDeletionAndVerifiesMinioObjectRemoval() throws Exception {
         String index = INDEX_PREFIX + UUID.randomUUID();
@@ -271,6 +387,9 @@ class DocumentFreshnessIndexTest {
 
         DocumentService documents = new DocumentService();
         ReflectionTestUtils.setField(documents, "fileUploadRepository", files);
+
+        when(stubLockedUploads(documents).getResultList())
+                .thenAnswer(invocation -> exists.get() ? List.of(upload) : List.of());
         ReflectionTestUtils.setField(documents, "documentVectorRepository", mock(DocumentVectorRepository.class));
         ReflectionTestUtils.setField(documents, "chunkInfoRepository", mock(ChunkInfoRepository.class));
         ReflectionTestUtils.setField(documents, "elasticsearchService", indexing);
@@ -297,7 +416,7 @@ class DocumentFreshnessIndexTest {
         return MockMvcBuilders.standaloneSetup(controller).build();
     }
 
-    private static MockMvc reindexMvc(ElasticsearchService indexing, String userId) throws Exception {
+    private static ReindexFixture reindexFixture(ElasticsearchService indexing, String userId) throws Exception {
         FileUpload upload = new FileUpload();
         upload.setFileMd5(TARGET_FILE);
         upload.setFileName("synthetic-freshness.txt");
@@ -309,12 +428,13 @@ class DocumentFreshnessIndexTest {
 
         UploadService uploads = mock(UploadService.class);
         byte[] content = NEW_TEXT.getBytes(StandardCharsets.UTF_8);
-        when(uploads.getMergedFileStream(TARGET_FILE)).thenReturn(new GetObjectResponse(
+        when(uploads.getMergedFileStream(TARGET_FILE)).thenAnswer(invocation -> new GetObjectResponse(
                 new Headers.Builder().build(), "synthetic", "synthetic", TARGET_FILE, new ByteArrayInputStream(content)));
 
         AtomicReference<List<DocumentVector>> parsedChunks = new AtomicReference<>(List.of());
         DocumentVectorRepository vectors = mock(DocumentVectorRepository.class);
-        when(vectors.findByFileMd5OrderByChunkIdAsc(TARGET_FILE)).thenAnswer(invocation -> parsedChunks.get());
+        when(vectors.findSearchableChunksForOwner(TARGET_FILE, userId, "synthetic", false))
+                .thenAnswer(invocation -> parsedChunks.get());
 
         ParseService parser = mock(ParseService.class);
         doAnswer(invocation -> {
@@ -322,10 +442,12 @@ class DocumentFreshnessIndexTest {
             DocumentVector chunk = new DocumentVector();
             chunk.setFileMd5(TARGET_FILE);
             chunk.setChunkId(1);
+            chunk.setChunkType(DocumentVector.CHILD);
+            chunk.setParentChunkId(PARENT_ID);
             chunk.setTextContent(new String(input.readAllBytes(), StandardCharsets.UTF_8));
             parsedChunks.set(List.of(chunk));
             return null;
-        }).when(parser).parseAndSave(eq(TARGET_FILE), any(InputStream.class), eq(userId), eq("synthetic"), eq(false));
+        }).when(parser).parseAndSave(eq(TARGET_FILE), any(InputStream.class), eq(userId), eq("synthetic"), eq(false), eq("synthetic-freshness.txt"));
 
         EmbeddingClient embeddings = mock(EmbeddingClient.class);
         when(embeddings.embedWithUsage(List.of(NEW_TEXT), userId, EmbeddingClient.UsageType.UPLOAD))
@@ -337,18 +459,34 @@ class DocumentFreshnessIndexTest {
 
         DocumentService documents = new DocumentService();
         ReflectionTestUtils.setField(documents, "fileUploadRepository", files);
+
+        TypedQuery<FileUpload> lockedUploads = stubLockedUploads(documents);
+        when(lockedUploads.getResultList()).thenReturn(List.of(upload));
         ReflectionTestUtils.setField(documents, "documentVectorRepository", vectors);
         ReflectionTestUtils.setField(documents, "uploadService", uploads);
         ReflectionTestUtils.setField(documents, "elasticsearchService", indexing);
         ReflectionTestUtils.setField(documents, "stringRedisTemplate", mock(StringRedisTemplate.class));
         ReflectionTestUtils.setField(documents, "parseService", parser);
         ReflectionTestUtils.setField(documents, "vectorizationService", vectorization);
+        return new ReindexFixture(documents, upload, files, parser, lockedUploads);
+    }
 
+    private static TypedQuery<FileUpload> stubLockedUploads(DocumentService documents) {
+        EntityManager entityManager = mock(EntityManager.class);
+        TypedQuery<FileUpload> query = mock(TypedQuery.class, RETURNS_SELF);
+        when(entityManager.createQuery(any(String.class), eq(FileUpload.class))).thenReturn(query);
+        ReflectionTestUtils.setField(documents, "entityManager", entityManager);
+        return query;
+    }
+
+    private static MockMvc reindexMvc(ElasticsearchService indexing, String userId) throws Exception {
+        ReindexFixture fixture = reindexFixture(indexing, userId);
         DocumentController controller = new DocumentController();
-        ReflectionTestUtils.setField(controller, "documentService", documents);
-        ReflectionTestUtils.setField(controller, "fileUploadRepository", files);
+        ReflectionTestUtils.setField(controller, "documentService", fixture.documents());
+        ReflectionTestUtils.setField(controller, "fileUploadRepository", fixture.files());
         return MockMvcBuilders.standaloneSetup(controller)
-                .alwaysExpect(result -> assertEquals(FileUpload.VECTORIZATION_STATUS_COMPLETED, upload.getVectorizationStatus()))
+                .alwaysExpect(result -> assertEquals(
+                        FileUpload.VECTORIZATION_STATUS_COMPLETED, fixture.upload().getVectorizationStatus()))
                 .build();
     }
 
@@ -372,6 +510,7 @@ class DocumentFreshnessIndexTest {
                 .mappings(mapping -> mapping
                         .properties("fileMd5", property -> property.keyword(keyword -> keyword))
                         .properties("chunkId", property -> property.integer(integer -> integer))
+                        .properties("parentChunkId", property -> property.long_(number -> number))
                         .properties("textContent", property -> property.text(text -> text))
                         .properties("userId", property -> property.keyword(keyword -> keyword))
                         .properties("orgTag", property -> property.keyword(keyword -> keyword))
@@ -456,6 +595,11 @@ class DocumentFreshnessIndexTest {
         ReflectionTestUtils.setField(service, "fileUploadRepository", mock(FileUploadRepository.class));
         ReflectionTestUtils.setField(service, "knowledgeIndexName", index);
         return service;
+    }
+
+    private record ReindexFixture(
+            DocumentService documents, FileUpload upload, FileUploadRepository files, ParseService parser,
+            TypedQuery<FileUpload> lockedUploads) {
     }
 
     private record Milestone(String name, Predicate<List<SearchResult>> matches) {

@@ -5,8 +5,10 @@ import co.elastic.clients.elasticsearch.core.BulkRequest;
 import co.elastic.clients.elasticsearch.core.BulkResponse;
 import co.elastic.clients.elasticsearch.core.CountResponse;
 import co.elastic.clients.elasticsearch.core.DeleteByQueryRequest;
+import co.elastic.clients.elasticsearch.core.DeleteByQueryResponse;
 import co.elastic.clients.elasticsearch.core.bulk.BulkOperation;
 import co.elastic.clients.elasticsearch.core.bulk.BulkResponseItem;
+import co.elastic.clients.elasticsearch.indices.RefreshRequest;
 import com.yizhaoqi.smartpai.entity.EsDocument;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -79,11 +81,22 @@ public class ElasticsearchService {
      */
     public void deleteByFileMd5(String fileMd5) {
         try {
+            // 删除查询只能匹配可搜索的文档，也要涵盖刚写入的部分成功批次。
+            var refresh = esClient.indices().refresh(RefreshRequest.of(r -> r.index(knowledgeIndexName)));
+            if (refresh.shards().failed().longValue() > 0) {
+                throw new IllegalStateException("删除前刷新索引失败");
+            }
             DeleteByQueryRequest request = DeleteByQueryRequest.of(d -> d
                     .index(knowledgeIndexName)
+                    .refresh(true)
                     .query(q -> q.term(t -> t.field("fileMd5").value(fileMd5)))
             );
-            esClient.deleteByQuery(request);
+            DeleteByQueryResponse response = esClient.deleteByQuery(request);
+            Long conflicts = response.versionConflicts();
+            if (Boolean.TRUE.equals(response.timedOut()) || !response.failures().isEmpty()
+                    || (conflicts != null && conflicts > 0)) {
+                throw new IllegalStateException("Elasticsearch 未完成文档清理");
+            }
         } catch (Exception e) {
             throw new RuntimeException("删除文档失败", e);
         }

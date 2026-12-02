@@ -7,6 +7,9 @@
       "chunkId": {
         "type": "integer"
       },
+      "parentChunkId": {
+        "type": "long"
+      },
       "pageNumber": {
         "type": "integer"
       },

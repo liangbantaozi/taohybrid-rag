@@ -3,6 +3,7 @@ package com.yizhaoqi.smartpai.client;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.reactive.function.client.WebClient;
 import java.util.List;
@@ -24,10 +25,14 @@ import org.slf4j.LoggerFactory;
 import com.yizhaoqi.smartpai.config.AiProperties;
 import com.yizhaoqi.smartpai.service.ModelProviderConfigService;
 import com.yizhaoqi.smartpai.service.UsageQuotaService;
+import com.yizhaoqi.smartpai.service.chunk.ChunkingProperties;
 import reactor.core.Disposable;
 
 @Service
 public class DeepSeekClient {
+
+    private static final int DEFAULT_SUMMARY_MAX_SNIPPET_CHARS = 1800;
+    private static final int DEFAULT_SUMMARY_MAX_TOTAL_CHARS = 6000;
 
     private final WebClient webClient;
     private final String apiKey;
@@ -37,6 +42,9 @@ public class DeepSeekClient {
     private final ModelProviderConfigService modelProviderConfigService;
     private final ObjectMapper objectMapper;
     private static final Logger logger = LoggerFactory.getLogger(DeepSeekClient.class);
+
+    @Autowired(required = false)
+    private ChunkingProperties chunkingProperties;
     
     public DeepSeekClient(@Value("${deepseek.api.url}") String apiUrl,
                          @Value("${deepseek.api.key}") String apiKey,
@@ -289,9 +297,29 @@ public class DeepSeekClient {
     }
 
     private String buildSummaryContext(List<SearchResult> searchResults) {
+        if (searchResults == null || searchResults.isEmpty()) {
+            return "";
+        }
+        int maxSnippetChars = resolveSummaryMaxSnippetChars();
+        int maxTotalChars = resolveSummaryMaxTotalChars();
+        int usedContextChars = 0;
+
         StringBuilder context = new StringBuilder();
         for (int i = 0; i < searchResults.size(); i++) {
             SearchResult result = searchResults.get(i);
+            if (result == null) {
+                continue;
+            }
+            int remainingBudget = maxTotalChars - usedContextChars;
+            if (remainingBudget <= 0) {
+                break;
+            }
+            String limitedText = limitText(
+                    resolveSummaryContextText(result),
+                    Math.min(maxSnippetChars, remainingBudget)
+            );
+            usedContextChars += limitedText.length();
+
             context.append("[").append(i + 1).append("] ");
             if (result.getFileName() != null && !result.getFileName().isBlank()) {
                 context.append("文件：").append(result.getFileName()).append("，");
@@ -302,7 +330,7 @@ public class DeepSeekClient {
                 context.append("，page=").append(result.getPageNumber());
             }
             context.append("\n")
-                    .append(limitText(result.getMatchedChunkText() != null ? result.getMatchedChunkText() : result.getTextContent(), 1800))
+                    .append(limitedText)
                     .append("\n\n");
         }
         return context.toString();
@@ -340,14 +368,49 @@ public class DeepSeekClient {
         }
     }
 
+    private int resolveSummaryMaxSnippetChars() {
+        if (chunkingProperties != null && chunkingProperties.getRetrievalContextMaxSnippetLength() > 0) {
+            return chunkingProperties.getRetrievalContextMaxSnippetLength();
+        }
+        return DEFAULT_SUMMARY_MAX_SNIPPET_CHARS;
+    }
+
+    private int resolveSummaryMaxTotalChars() {
+        if (chunkingProperties != null && chunkingProperties.getRetrievalContextMaxTotalLength() > 0) {
+            return chunkingProperties.getRetrievalContextMaxTotalLength();
+        }
+        return DEFAULT_SUMMARY_MAX_TOTAL_CHARS;
+    }
+
+    private String resolveSummaryContextText(SearchResult result) {
+        if (result == null) {
+            return "";
+        }
+        if (result.getTextContent() != null && !result.getTextContent().isBlank()) {
+            return result.getTextContent();
+        }
+        return result.getMatchedChunkText() != null ? result.getMatchedChunkText() : "";
+    }
+
     private String limitText(String text, int maxChars) {
-        if (text == null) {
+        if (text == null || maxChars <= 0) {
             return "";
         }
         if (text.length() <= maxChars) {
             return text;
         }
-        return text.substring(0, maxChars) + "...";
+        if (maxChars <= 3) {
+            int cut = maxChars;
+            if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+                cut--;
+            }
+            return text.substring(0, cut);
+        }
+        int cut = maxChars - 3;
+        if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+            cut--;
+        }
+        return text.substring(0, cut) + "...";
     }
 
     private record SummaryEndpoint(WebClient webClient, String model, String provider) {

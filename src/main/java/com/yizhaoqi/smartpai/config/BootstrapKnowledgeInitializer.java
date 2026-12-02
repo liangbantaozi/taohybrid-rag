@@ -97,6 +97,10 @@ public class BootstrapKnowledgeInitializer implements CommandLineRunner {
         long totalSize = Files.size(documentPath);
         String ownerUserId = resolveOwnerUserId();
 
+        if (hasForeignOwner(fileMd5, ownerUserId)) {
+            logger.warn("启动知识库文档的文件指纹已被其他用户使用，跳过导入: fileMd5={}", fileMd5);
+            return;
+        }
         cleanupBootstrapHistory(fileName, fileMd5, ownerUserId);
 
         if (isBootstrapDocumentReady(fileMd5, fileName, ownerUserId)) {
@@ -104,8 +108,9 @@ public class BootstrapKnowledgeInitializer implements CommandLineRunner {
             return;
         }
 
-        cleanupBootstrapData(fileMd5, ownerUserId);
-        importBootstrapDocument(documentPath, fileMd5, fileName, totalSize, ownerUserId);
+        if (cleanupBootstrapData(fileMd5, ownerUserId)) {
+            importBootstrapDocument(documentPath, fileMd5, fileName, totalSize, ownerUserId);
+        }
     }
 
     private void cleanupBootstrapHistory(String fileName, String currentFileMd5, String ownerUserId) {
@@ -171,12 +176,16 @@ public class BootstrapKnowledgeInitializer implements CommandLineRunner {
 
     private void importBootstrapDocument(Path documentPath, String fileMd5, String fileName, long totalSize, String ownerUserId)
             throws IOException, TikaException {
+        if (hasForeignOwner(fileMd5, ownerUserId)) {
+            logger.warn("启动知识库文档的文件指纹已被其他用户使用，跳过导入: fileMd5={}", fileMd5);
+            return;
+        }
         logger.info("开始导入启动知识库文档: path={}, fileMd5={}", documentPath, fileMd5);
 
         uploadToMinio(documentPath, fileMd5);
 
         try (InputStream inputStream = Files.newInputStream(documentPath)) {
-            parseService.parseAndSave(fileMd5, inputStream, ownerUserId, bootstrapOrgTag, bootstrapPublic);
+            parseService.parseAndSave(fileMd5, inputStream, ownerUserId, bootstrapOrgTag, bootstrapPublic, fileName);
         } catch (Exception e) {
             cleanupBootstrapData(fileMd5, ownerUserId);
             throw e;
@@ -225,7 +234,17 @@ public class BootstrapKnowledgeInitializer implements CommandLineRunner {
         }
     }
 
-    private void cleanupBootstrapData(String fileMd5, String ownerUserId) {
+    private boolean hasForeignOwner(String fileMd5, String ownerUserId) {
+        return fileUploadRepository.findAllByFileMd5(fileMd5).stream()
+                .anyMatch(fileUpload -> !ownerUserId.equals(fileUpload.getUserId()))
+                || documentVectorRepository.existsByFileMd5AndUserIdNot(fileMd5, ownerUserId);
+    }
+
+    private boolean cleanupBootstrapData(String fileMd5, String ownerUserId) {
+        if (hasForeignOwner(fileMd5, ownerUserId)) {
+            logger.warn("启动知识库文档的文件指纹已被其他用户使用，跳过清理: fileMd5={}", fileMd5);
+            return false;
+        }
         try {
             minioClient.removeObject(
                     RemoveObjectArgs.builder()
@@ -244,7 +263,7 @@ public class BootstrapKnowledgeInitializer implements CommandLineRunner {
         }
 
         try {
-            documentVectorRepository.deleteByFileMd5(fileMd5);
+            documentVectorRepository.deleteByFileMd5AndUserId(fileMd5, ownerUserId);
         } catch (Exception e) {
             logger.warn("清理启动知识库分块数据失败: fileMd5={}, error={}", fileMd5, e.getMessage());
         }
@@ -254,6 +273,7 @@ public class BootstrapKnowledgeInitializer implements CommandLineRunner {
         } catch (Exception e) {
             logger.warn("清理启动知识库文件记录失败: fileMd5={}, error={}", fileMd5, e.getMessage());
         }
+        return true;
     }
 
     private String resolveOwnerUserId() {

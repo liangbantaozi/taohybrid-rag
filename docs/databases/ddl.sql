@@ -56,13 +56,18 @@ CREATE TABLE document_vectors (
                                   vector_id BIGINT AUTO_INCREMENT PRIMARY KEY COMMENT '向量记录唯一标识',
                                   file_md5 VARCHAR(32) NOT NULL COMMENT '关联的文件MD5值',
                                   chunk_id INT NOT NULL COMMENT '文本分块序号',
+                                  chunk_type VARCHAR(16) COMMENT 'PARENT 或 CHILD，历史分块为 NULL',
+                                  parent_chunk_id BIGINT COMMENT '父块的 vector_id，父块及历史分块为 NULL',
                                   text_content TEXT COMMENT '文本内容',
                                   page_number INT COMMENT 'PDF页码，用于引用定位',
                                   anchor_text VARCHAR(255) COMMENT '页内定位锚点文本',
+                                  section_title VARCHAR(255) COMMENT '所属章节标题',
+                                  section_path VARCHAR(512) COMMENT '所属章节路径',
                                   model_version VARCHAR(32) COMMENT '向量模型版本',
                                   user_id VARCHAR(64) NOT NULL COMMENT '上传用户ID',
                                   org_tag VARCHAR(50) COMMENT '文件所属组织标签',
-                                  is_public BOOLEAN NOT NULL DEFAULT FALSE COMMENT '文件是否公开'
+                                  is_public BOOLEAN NOT NULL DEFAULT FALSE COMMENT '文件是否公开',
+                                  KEY idx_document_vectors_file_owner (file_md5, user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='文档向量存储表';
 
 CREATE TABLE rate_limit_configs (

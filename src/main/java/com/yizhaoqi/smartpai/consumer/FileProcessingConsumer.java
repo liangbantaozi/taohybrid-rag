@@ -3,8 +3,6 @@ package com.yizhaoqi.smartpai.consumer;
 import com.yizhaoqi.smartpai.config.KafkaConfig;
 import com.yizhaoqi.smartpai.model.FileProcessingTask;
 import com.yizhaoqi.smartpai.service.DocumentService;
-import com.yizhaoqi.smartpai.service.ParseService;
-import com.yizhaoqi.smartpai.service.VectorizationService;
 import io.minio.errors.*;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,30 +19,20 @@ import java.security.NoSuchAlgorithmException;
 @Slf4j
 public class FileProcessingConsumer {
 
-    private final ParseService parseService;
-    private final VectorizationService vectorizationService;
     private final DocumentService documentService;
     @Autowired
     private KafkaConfig kafkaConfig;
 
 
-    public FileProcessingConsumer(
-            ParseService parseService,
-            VectorizationService vectorizationService,
-            DocumentService documentService
-    ) {
-        this.parseService = parseService;
-        this.vectorizationService = vectorizationService;
+    public FileProcessingConsumer(DocumentService documentService) {
         this.documentService = documentService;
     }
 
     @KafkaListener(topics = "#{kafkaConfig.getFileProcessingTopic()}", groupId = "#{kafkaConfig.getFileProcessingGroupId()}")
     public void processTask(FileProcessingTask task) {
-        log.info("Received task: {}", task);
+        log.info("收到文件处理任务: fileMd5={}, taskType={}", task.getFileMd5(), task.getTaskType());
         log.info("文件权限信息: userId={}, orgTag={}, isPublic={}", 
                 task.getUserId(), task.getOrgTag(), task.isPublic());
-
-        documentService.markVectorizationProcessing(task.getFileMd5(), false);
 
         if (FileProcessingTask.TASK_TYPE_REINDEX.equals(task.getTaskType())) {
             processReindexTask(task);
@@ -53,6 +41,7 @@ public class FileProcessingConsumer {
 
         InputStream fileStream = null;
         try {
+            documentService.markUploadVectorizationProcessing(task.getFileMd5(), task.getUserId());
             // 下载文件
             fileStream = downloadFileFromStorage(task.getFilePath());
             // 在 downloadFileFromStorage 返回后立即检查流是否可读
@@ -65,24 +54,11 @@ public class FileProcessingConsumer {
                 fileStream = new BufferedInputStream(fileStream);
             }
 
-            // 解析文件
-            parseService.parseAndSave(task.getFileMd5(), fileStream, 
-                    task.getUserId(), task.getOrgTag(), task.isPublic());
-            log.info("文件解析完成，fileMd5: {}", task.getFileMd5());
-
-            // 向量化处理
-            VectorizationService.VectorizationUsageResult vectorizationResult = vectorizationService.vectorizeWithUsage(
-                    task.getFileMd5(),
-                    task.getUserId(),
-                    task.getOrgTag(),
-                    task.isPublic(),
-                    task.getUserId()
-            );
-            documentService.markVectorizationCompleted(task.getFileMd5(), vectorizationResult);
+            documentService.indexUploadedDocument(task.getFileMd5(), task.getUserId(), fileStream);
             log.info("向量化完成，fileMd5: {}", task.getFileMd5());
         } catch (Exception e) {
-            documentService.markVectorizationFailed(task.getFileMd5(), e);
-            log.error("Error processing task: {}", task, e);
+            documentService.markUploadVectorizationFailed(task.getFileMd5(), task.getUserId(), e);
+            log.error("处理文件任务失败: fileMd5={}", task.getFileMd5(), e);
             // 抛出异常让 Kafka 的 DefaultErrorHandler 捕获并触发重试 / 死信
             throw new RuntimeException("Error processing task", e);
         } finally {
@@ -102,10 +78,10 @@ public class FileProcessingConsumer {
             String requesterId = task.getRequesterId() == null || task.getRequesterId().isBlank()
                     ? task.getUserId()
                     : task.getRequesterId();
-            documentService.reindexDocument(task.getFileMd5(), requesterId);
+            documentService.reindexDocument(task.getFileMd5(), requesterId, task.getUserId());
         } catch (Exception e) {
-            documentService.markVectorizationFailed(task.getFileMd5(), e);
-            log.error("Error reindexing task: {}", task, e);
+            documentService.markUploadVectorizationFailed(task.getFileMd5(), task.getUserId(), e);
+            log.error("重建文件索引任务失败: fileMd5={}", task.getFileMd5(), e);
             throw new RuntimeException("Error reindexing task", e);
         }
     }
@@ -117,8 +93,6 @@ public class FileProcessingConsumer {
      * @return 文件输入流
      */
     private InputStream downloadFileFromStorage(String filePath) throws ServerException, InsufficientDataException, ErrorResponseException, IOException, NoSuchAlgorithmException, InvalidKeyException, InvalidResponseException, XmlParserException, InternalException {
-        log.info("Downloading file from storage: {}", filePath);
-
         try {
             // 如果是文件系统路径
             File file = new File(filePath);
@@ -129,7 +103,6 @@ public class FileProcessingConsumer {
 
             // 如果是远程 URL
             if (filePath.startsWith("http://") || filePath.startsWith("https://")) {
-                log.info("Detected remote URL: {}", filePath);
                 URL url = new URL(filePath);
                 HttpURLConnection connection = (HttpURLConnection) url.openConnection();
                 connection.setRequestMethod("GET");
@@ -147,7 +120,7 @@ public class FileProcessingConsumer {
                     log.error("Access forbidden - possible expired presigned URL");
                     throw new IOException("Access forbidden - the presigned URL may have expired");
                 } else {
-                    log.error("Failed to download file, HTTP response code: {} for URL: {}", responseCode, filePath);
+                    log.error("Failed to download file, HTTP response code: {}", responseCode);
                     throw new IOException(String.format("Failed to download file, HTTP response code: %d", responseCode));
                 }
             }
@@ -155,7 +128,7 @@ public class FileProcessingConsumer {
             // 如果既不是文件路径也不是 URL
             throw new IllegalArgumentException("Unsupported file path format: " + filePath);
         } catch (Exception e) {
-            log.error("Error downloading file from storage: {}", filePath, e);
+            log.error("Error downloading file from storage: {}", e.getClass().getSimpleName());
             return null; // 或者抛出异常
         }
     }

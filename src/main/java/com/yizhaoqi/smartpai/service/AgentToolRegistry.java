@@ -9,6 +9,8 @@ import com.yizhaoqi.smartpai.client.DeepSeekClient;
 import com.yizhaoqi.smartpai.entity.SearchResult;
 import com.yizhaoqi.smartpai.model.FileUpload;
 import com.yizhaoqi.smartpai.repository.FileUploadRepository;
+import com.yizhaoqi.smartpai.service.chunk.ChunkingProperties;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -27,6 +29,8 @@ public class AgentToolRegistry {
 
     private static final int DEFAULT_TOP_K = 5;
     private static final int MAX_SEARCH_DOCS = 20;
+    private static final int DEFAULT_MAX_CONTEXT_SNIPPET_CHARS = 1800;
+    private static final int DEFAULT_MAX_CONTEXT_TOTAL_CHARS = 6000;
 
     private final HybridSearchService hybridSearchService;
     private final GraphSearchService graphSearchService;
@@ -37,6 +41,9 @@ public class AgentToolRegistry {
     private final String knowledgeIndexName;
     private final List<AgentTool> tools;
     private final Map<String, ToolHandler> handlers;
+
+    @Autowired(required = false)
+    private ChunkingProperties chunkingProperties;
 
     public AgentToolRegistry(HybridSearchService hybridSearchService,
                              GraphSearchService graphSearchService,
@@ -307,11 +314,25 @@ public class AgentToolRegistry {
             return "未检索到相关知识库片段。";
         }
 
+        int maxSnippetChars = resolveMaxContextSnippetChars();
+        int maxTotalChars = resolveMaxContextTotalChars();
+        int usedContextChars = 0;
+
         StringBuilder output = new StringBuilder("检索到 ").append(results.size()).append(" 个知识库片段。")
                 .append("请基于这些片段回答用户问题；不得声称知识库暂无相关信息。")
                 .append("如果片段信息不足，请说明“基于已检索片段只能确认……”并标注来源编号。");
         for (int i = 0; i < results.size(); i++) {
             SearchResult result = results.get(i);
+            if (result == null) {
+                continue;
+            }
+            int remainingBudget = maxTotalChars - usedContextChars;
+            if (remainingBudget <= 0) {
+                break;
+            }
+            String limitedText = limitText(resolveContextText(result), Math.min(maxSnippetChars, remainingBudget));
+            usedContextChars += limitedText.length();
+
             output.append("\n\n[").append(i + 1).append("] ");
             if (result.getFileName() != null && !result.getFileName().isBlank()) {
                 output.append(result.getFileName()).append(" ");
@@ -325,7 +346,7 @@ public class AgentToolRegistry {
                 output.append(", score=").append(String.format(Locale.ROOT, "%.4f", result.getScore()));
             }
             output.append(")\n")
-                    .append(limitText(result.getMatchedChunkText() != null ? result.getMatchedChunkText() : result.getTextContent(), 1200));
+                    .append(limitedText);
         }
         return output.toString();
     }
@@ -386,14 +407,49 @@ public class AgentToolRegistry {
         return Math.max(min, Math.min(max, value));
     }
 
+    private int resolveMaxContextSnippetChars() {
+        if (chunkingProperties != null && chunkingProperties.getRetrievalContextMaxSnippetLength() > 0) {
+            return chunkingProperties.getRetrievalContextMaxSnippetLength();
+        }
+        return DEFAULT_MAX_CONTEXT_SNIPPET_CHARS;
+    }
+
+    private int resolveMaxContextTotalChars() {
+        if (chunkingProperties != null && chunkingProperties.getRetrievalContextMaxTotalLength() > 0) {
+            return chunkingProperties.getRetrievalContextMaxTotalLength();
+        }
+        return DEFAULT_MAX_CONTEXT_TOTAL_CHARS;
+    }
+
+    private String resolveContextText(SearchResult result) {
+        if (result == null) {
+            return "";
+        }
+        if (result.getTextContent() != null && !result.getTextContent().isBlank()) {
+            return result.getTextContent();
+        }
+        return result.getMatchedChunkText() != null ? result.getMatchedChunkText() : "";
+    }
+
     private String limitText(String text, int maxChars) {
-        if (text == null) {
+        if (text == null || maxChars <= 0) {
             return "";
         }
         if (text.length() <= maxChars) {
             return text;
         }
-        return text.substring(0, maxChars) + "...";
+        if (maxChars <= 3) {
+            int cut = maxChars;
+            if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+                cut--;
+            }
+            return text.substring(0, cut);
+        }
+        int cut = maxChars - 3;
+        if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+            cut--;
+        }
+        return text.substring(0, cut) + "...";
     }
 
     private String nullToDash(Object value) {

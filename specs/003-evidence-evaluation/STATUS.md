@@ -26,3 +26,91 @@
 | 改写后拒答 | 0/1 | 1/5 |
 
 CLI 输出与独立手算一致。零分母输出 null，重复题号拒绝。上述结果是对固定输出的计算验证。真实检索策略性能、改写收益和真实模型作答仍待评测。本阶段合成交付包括离线脚本、固定样例与复算汇总。
+
+## 主对话续接
+
+001 检索权限、002 文档新鲜度、003 合成证据评测均已发布。已回读公开 GitHub main，当前为 `09fefcd22ff96884e057d617ff5398f17c474ff9`。本次 003 的七个文件包含标准库离线脚本、六道固定合成题、规格、任务和复算汇总。三种检索及三种作答模式与手算一致，零分母与重复题号检查通过，暂存区格式检查通过。
+
+主工作区为 `D:\codextest\TaoHybridRAG` 的 main。发布后仅有未跟踪的本地 .codex 文件。本节为本地续接记录。后续规划与执行由新主对话接手。
+
+002 尚待验证完整浏览器登录、重开会话和打开引用；无头浏览器组件的三个用例及后端定向回归已通过。全量前端类型检查在 768 与 1280 MiB Node 堆均耗尽。003 的真实语料、真实模型和付费评测暂缓。私有评测材料 D 盘备份范围和位置待确认。备案旧自动化已删除。现有发布授权限于已完成的阶段。
+
+### 2026-12-01 定时续接核对
+
+本地 main 为 `09fefcd`。原主对话已完成 002 全量前端类型检查（退出码 0、12 秒、峰值 942 MiB）和真实 Edge 登录、重开会话、引用权限验收。本轮回读历史结论，未重跑联调。003 真实语料、付费模型和私有材料备份仍暂缓。
+
+分块一期已有两处未提交的测试修订，位于 `ParseServiceUnitTest.java`。已核对 `.tmp/chunking-phase1/maven-h2-after-fix.log`，两组共 19 项通过，失败、错误、跳过均为 0；本轮 `git diff --check` 通过。另有既存本交接文件改动与未跟踪 `.codex/`。
+
+下一步按 `docs/chunking-optimization-plan.md` 审定二期模块拆分范围。抽取 DocumentChunker 和配置绑定属于架构调整，待用户确认具体文件与影响后实施；验收需覆盖独立分块测试及原有解析、入库行为。
+
+### 2026-12-01 验证回写
+
+002 使用 D 盘 Node 直接执行 `vue-tsc --noEmit --skipLibCheck`，全量前端类型检查通过。真实 Edge 验证了登录、重开已持久化的合成会话及按当前权限查看引用。实际组织撤权由 002 后端应用回归验证。详见 [002 补充验证](../002-document-freshness/STATUS.md#2026-12-01-补充验证)。003 真实评测与私有材料备份仍按原安排暂缓。
+
+分块一期离线 H2 定向测试 19 项全部通过，无失败、错误或跳过。该记录覆盖两个现有解析测试类，完整文档入库和真实检索效果未在这组测试中验证。详见 [分块优化计划](../../docs/chunking-optimization-plan.md)。
+
+### 2026-12-01 分块二期完成后交接
+
+原工作区 D:\codextest\TaoHybridRAG，本地 main，HEAD 为 09fefcd22ff96884e057d617ff5398f17c474ff9。二期按用户确认的五个文件实施，未提交。ParseService 委派给新增的 service/chunk/DocumentChunker 和 ChunkingProperties，两份解析测试已更新。工作区还包含 docs/chunking-optimization-plan.md、002 和 003 的 STATUS.md 以及既有未跟踪 .codex/，均须保留。
+
+实际离线 H2 定向回归 25/25，通过 git diff --check。日志 .tmp/chunking-phase2/maven-h2-verified.log。跨缓冲和多页保存/预估已测，多页测试使用合成页，未运行真实 LiteParse 或完整入库。缺失 chunk-size 时现默认 512。当前无运行中联调服务。真实语料/模型、付费评测暂缓，私有材料备份范围与目标待确认。
+
+下一步先读分块计划并回读 Git 状态，按既有文档授权同步二期进度，只读盘点三期 Parent-Child 的存储、索引、历史数据兼容和授权过滤，提交具体方案、文件清单、影响和验收方法。三期架构及写入范围尚待确认。无新增提交或发布授权。
+
+### 2026-12-02 分块三期收尾复核
+
+本地工作区已完成分块三期 Parent-Child 数据模型、入库、向量化、ES `parentChunkId` 映射及多租户清理改动（均未提交，保留 `.codex/` 及既往未提交文档）。使用 D 盘 JDK 17 + Maven 3.9.6 离线 H2 重跑 7 个定向测试类（`.tmp/chunking-phase3/maven-h2-closeout.log`），共 50 项运行、45 通过、0 失败、0 错误、5 项依赖真实 ES 默认跳过。真实 MySQL/ES 联调未运行。已回写 `docs/chunking-optimization-plan.md`，下一步按用户批准的三阶段离线工作流推进四期「检索侧上下文扩展」。
+
+### 2026-12-02 分块四期离线交付
+
+按三阶段串行工作流完成分块四期「检索侧上下文扩展」（未启用可选 MMR，均未提交，保留 `.codex/` 及 1~3 期改动）：新增 `RetrievalContextExpander` 与 `RetrievalContextExpanderTest`，更新 `SearchResult`、`DocumentVectorRepository`、`ChunkingProperties`、`HybridSearchService`、`AgentToolRegistry`、`ChatHandler`、`DeepSeekClient`、`application.yml` 及 3 个回归测试类。D 盘离线 H2 最终定向回归（`.tmp/chunking-phase4/stage3-maven-final.log`）8 个测试类共运行 67 项、62 通过、0 失败、0 错误、5 项依赖真实 ES 默认跳过，`git diff --check` 通过。真实 MySQL/ES/浏览器联调暂未运行；下一步可选先做真实栈抽测或按同一三阶段工作流进入五期「结构化文档专项优化」。
+
+### 2026-12-02 五期续接交接
+
+- 当前目标：按三阶段离线工作流完成 `docs/chunking-optimization-plan.md` 五期「结构化文档专项优化」，完成后停止等待用户统一执行 1~5 期真实联调。
+- 工作区与基线：主工作区 `D:\codextest\TaoHybridRAG`，分支 `main`（`HEAD` 为 `09fefcd`），保留全部 1~4 期未提交改动与未跟踪 `.codex/`，严禁覆盖、回滚或删除任何文件。
+- 已批准的五期范围与文件边界：
+  - 阶段 1（模型 `inherit`）：修改 `DocumentVector.java`、`docs/databases/ddl.sql`（新增可空字段 `section_title VARCHAR(255)`、`section_path VARCHAR(512)`，不改 ES mapping）、`DocumentChunker.java`（强化 OCR/无标点兜底）；新增 `service/chunk/StructuredDocumentChunker.java` 与 `service/chunk/StructuredDocumentChunkerTest.java`（覆盖 Markdown 标题绑定/`sectionPath`/代码块保留、表格表头重复切块、PDF 短页跨页合并 parent 且 child 保留原始 `pageNumber`、Word 结构块聚合、OCR 无标点兜底）。
+  - 阶段 2（模型 `inherit`）：修改 `ParseService.java`（兼容重载 `fileName`、PDF 跨页聚合、基于现有 Tika XHTML 的 Word 结构提取、Markdown 路由、`sectionTitle`/`sectionPath` 落库与预估同口径），并在 `DocumentService.java`、`UploadController.java`、`BootstrapKnowledgeInitializer.java` 透传既有 `fileName`。
+  - 阶段 3（模型 `flash`）：修改 `ParseServiceUnitTest.java`、`ParseServiceTest.java` 补齐合成 `.docx`（用既有 POI `XWPFDocument`）/ Markdown / 多短页 PDF / OCR 端到端离线 H2 测试并运行全套 1~5 期定向回归；全部独立复核通过后回写 `docs/chunking-optimization-plan.md` 与本文件。
+- 严格禁止边界：不新增外部 Maven 运行时依赖、不写入 C 盘临时文件/缓存/日志（工具链与日志统一用 D 盘 `.local-tools/`、`.m2/repository`、`.tmp/chunking-phase5/`）、不启动外部容器、不重启后端、不调用真实模型/付费接口、不执行 `git commit`/`push`；若超出既定文件清单或需改 ES mapping，先暂停征询用户。
+
+### 2026-12-02 分块五期离线交付与 1~5 期总交接
+
+- 当前状态：分块优化计划一至五期全部在本地工作区 `D:\codextest\TaoHybridRAG`（分支 `main`、`HEAD` `09fefcd`，保留 `.codex/` 与全部未提交改动，未执行提交/推送）离线实现并通过 H2 定向回归。
+- 五期改动清单：
+  - 新增：`src/main/java/com/yizhaoqi/smartpai/service/chunk/StructuredDocumentChunker.java`、`src/test/java/com/yizhaoqi/smartpai/service/chunk/StructuredDocumentChunkerTest.java`。
+  - 修改：`DocumentVector.java`、`docs/databases/ddl.sql`（可空 `section_title VARCHAR(255)` / `section_path VARCHAR(512)`，未改 ES mapping、未改 `pom.xml`）、`DocumentChunker.java`、`ParseService.java`、`DocumentService.java`、`UploadController.java`、`BootstrapKnowledgeInitializer.java`、`BootstrapKnowledgeInitializerTest.java`（经确认最小同步 6 参 mock 校验）、`DocumentFreshnessIndexTest.java`（经确认最小同步 6 参 mock stub）、`ParseServiceUnitTest.java`、`ParseServiceTest.java`，以及进度文档 `docs/chunking-optimization-plan.md` 与本文件。
+- 实际验证（D 盘离线 JDK 17 + Maven 3.9.6 + 内存 H2，临时目录与日志均在 `.tmp/chunking-phase5/`）：
+  - 阶段 1（`.tmp/chunking-phase5/stage1-maven.log`）：41/41 通过。
+  - 阶段 2（`.tmp/chunking-phase5/stage2-maven.log`）：48/48 通过（含 `UploadControllerTest` 4/4、`BootstrapKnowledgeInitializerTest` 3/3）。
+  - 阶段 3 最终定向回归（`.tmp/chunking-phase5/stage3-maven-final.log`）：9 个核心测试类共运行 87 项、82 通过、0 失败、0 错误、5 项依赖真实 ES 的 `@EnabledIfSystemProperty` 用例默认跳过（`DocumentFreshnessIndexTest` 3 项、`HybridSearchAccessControlTest` 2 项）；`git diff --check` 通过。
+- 未运行项与后续动作：真实 MySQL/Redis/Elasticsearch/Kafka/MinIO/前端浏览器端到端联调待用户按 1~5 期联调清单统一执行；`specs/003` 真实语料/模型与付费评测、私有评测材料 D 盘备份继续暂缓；无自动提交或发布授权。
+
+### 2026-12-02 真实环境联调（合成 PDF 首轮）
+
+- 联调样本：`.tmp/live-chunk-smoke/synthetic-project-cedar.pdf`（MD5：`efa82564c1a964ea73ccb5588226ec6f`），相关执行记录已核对 `logs/smartpai.2026-12-02.log` 与 `logs/business.2026-12-02.log`。
+- 已通过项：
+  - 入库：真实分片合并 -> MinIO -> LiteParse 预估 -> Kafka -> `ParseService` 落库（MySQL 保存 1 个父块、2 个子块）-> 现有 Embedding 真实向量化并收录 2 个子块至 ES 索引 `tao_hybrid_rag_knowledge_base`。
+  - 检索：`/api/v1/search/hybrid`（`topK=1`）命中 `synthetic-project-cedar.pdf`（`chunkId=1`），返回跨两页的父块扩展上下文，后端日志确认仅返回 1 条结果。
+  - 预览：`/api/v1/documents/preview` 与 `/api/v1/documents/page-preview`（`pageNumber=2`）均返回 200，成功渲染并缓存 PDF 第 2 页。
+- 本轮未验证项（待后续步骤补测）：外部 LLM（DeepSeek）聊天问答、从聊天回答点击引用跳转及历史会话引用回看、重建索引与删除清理、以及 `.md`/`.docx`/`.txt` 其余文档格式与多租户隔离抽测。
+
+### 2026-12-02 真实环境联调（阶段 2 & 阶段 3 完整结果）
+
+- 阶段 2（真实浏览器 DeepSeek 问答、引用跳转与历史回看，已通过）：
+  - 在 `http://localhost:9528/#/chat` 与 `http://localhost:9528/#/chat-history`（`admin` 登录，会话 `d0ecd267-c20e-4c57-915c-356ade3f6650`）实测 DeepSeek 实时回答，完整覆盖 `synthetic-project-cedar.pdf` 第 1 页（`fictional inventory exercise`、`recovery register`）与第 2 页（`CEDAR-RL-7264`、合成测试数据/不代表真实凭据），验证四期父块扩展与同父块去重在真实 LLM 链路生效。
+  - 点击实时回答及刷新后 `#/chat-history` 持久化记录中的引用，均触发 `/api/v1/documents/preview` 与 `/api/v1/documents/page-preview`（全部 HTTP `200`）并渲染 PDF `<canvas>`，全流程 HTTP >=400 错误 `0` 条、控制台错误 `0` 条。
+  - 预期内 UX 细节：第 1、2 页合并进同一父块且同父块去重保留 `来源#1` 锚定子块 `chunkId=1/pageNumber=1` 时，LLM 在正文可能写出 `(第2页)`，点击 `来源#1` 按四期口径跳转至子块 `pageNumber=1`。
+- 阶段 3A（合成 PDF 重建索引与删除清理，已通过）：
+  - `POST /api/v1/documents/efa82564c1a964ea73ccb5588226ec6f/reindex` -> HTTP `200`（`actualChunkCount=2`、`actualEmbeddingTokens=79`）：MySQL `document_vectors` 旧 `vector_id`（`1090/1091/1092`）完全替换为新 `1 PARENT (1093) + 2 CHILD (1094/1095)`（`page_number=1/2`），ES `tao_hybrid_rag_knowledge_base` 保持精确 2 条 `CHILD`（`parentChunkId=1093`，无旧残留），混合检索仍命中并扩展跨两页上下文（`179 -> 397` 字符）。
+  - `DELETE /api/v1/documents/efa82564c1a964ea73ccb5588226ec6f` -> HTTP `200`：MySQL `file_upload`/`document_vectors` 归零、ES 归零、MinIO `HEAD` 返回 `404`、预览返回 `404`、混合检索不再命中。
+- 阶段 3B（五期多格式 `.md` / `.docx` / `.txt` 真实栈入库、检索与清理，已通过；证据：`.tmp/live-chunk-smoke/task3b_results.json`）：
+  - `synthetic-phase5-guide.md`：预估/实际/MySQL CHILD/ES 均为 `8`（`3 PARENT + 8 CHILD`），`section_title`/`section_path` 非空且层级完整，无孤立标题子块，围栏代码块完整保留，20 行管道表拆分为 4 个子块且全部重复表头；混合检索父块扩展生效（`242 -> 312`、`452 -> 1372`）。
+  - `synthetic-phase5-spec.docx`：预估/实际/MySQL CHILD/ES 均为 `6`（`3 PARENT + 6 CHILD`），Tika Word 结构解析生效、`section_title`/`section_path` 非空、列表与 18 行表格（拆分为 3 个子块且全部重复表头）正确落库；混合检索父块扩展生效（`471 -> 1322`）。
+  - `synthetic-phase5-ocr.txt`（1537 字纯无标点中文）：预估/实际/MySQL CHILD/ES 均为 `3`（`1 PARENT + 3 CHILD`，子块长度 `511/614/617`，相邻重叠 `100/99` 字），无超长块；混合检索父块扩展生效（`614 -> 1537`）。
+  - 上述 3 份合成文档均已通过 `DELETE /api/v1/documents/{fileMd5}` 彻底清理（MySQL/ES 归零、MinIO `404`），存量基线未受影响（剩余 `file_upload=19` 行、ES=`279` 条），阶段 3 期间 `logs/smartpai.2026-12-02.log` 零 `ERROR`、零 `WARN`、零异常堆栈。
+- 未运行项与继续暂缓项：
+  - 跨用户在线登录检索隔离：配置中无普通用户明文密码，本轮未伪造令牌或改动用户表；已核实合成文档权限字段严格落标 `userId=1, orgTag=admin, isPublic=false`（离线 `HybridSearchAccessControlTest` 7/7 已通过），如需在线跨用户复测待用户提供普通账号登录或授权新建临时测试账号。
+  - 5 项 `@EnabledIfSystemProperty` 门控真实 ES 用例（`DocumentFreshnessIndexTest` 3 项、`HybridSearchAccessControlTest` 2 项）：硬编码依赖无认证独立集群 `taohybrid-sdd001-local`（及 `19002` 隔离 MinIO），不适用于当前带认证的开发 ES（`localhost:9201`），本轮未运行（`001`/`002` 历史验收已跑过）。
+  - `specs/003` 真实语料/模型与付费评测、私有评测材料 D 盘备份、四期可选 MMR、以及 1~5 期 `git commit`/`push` 继续待用户确认。

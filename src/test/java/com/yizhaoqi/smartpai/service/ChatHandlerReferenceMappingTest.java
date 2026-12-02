@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.entity.SearchResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.springframework.data.redis.core.RedisTemplate;
@@ -14,6 +15,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -145,6 +148,93 @@ class ChatHandlerReferenceMappingTest {
         assertEquals(2, audit.graphResultCount());
         assertEquals(38L, audit.graphElapsedMs());
         assertEquals(true, graphMetric.searchKnowledgeBeforeGraph());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void expandedParentTextDoesNotDriftChildReferenceMapping() {
+        String childText1 = "核心子块1：第12页约定故障恢复SLA为15分钟。";
+        String largeParentText1 = "父块前序章节：系统总体架构与冗余说明。".repeat(30)
+                + childText1
+                + "父块后续章节：附表与历史修订记录。".repeat(30);
+
+        String childText2 = "核心子块2：第18页说明审计日志至少保留180天。";
+        String largeParentText2 = "无关父块前文段落一。无关父块前文段落二。".repeat(25)
+                + childText2
+                + "无关父块后文段落三。".repeat(25);
+
+        SearchResult expandedWithAnchor = new SearchResult(
+                "md5-parent-1",
+                14,
+                largeParentText1,
+                0.96,
+                "1",
+                "ORG",
+                false,
+                "sla-guide.pdf",
+                12,
+                "第12页约定故障恢复SLA为15分钟",
+                "HYBRID",
+                childText1,
+                901L
+        );
+        SearchResult expandedWithoutAnchor = new SearchResult(
+                "md5-parent-2",
+                23,
+                largeParentText2,
+                0.89,
+                "1",
+                "ORG",
+                false,
+                "audit-policy.pdf",
+                18,
+                null,
+                "TEXT_ONLY",
+                childText2,
+                902L
+        );
+
+        ChatHandler.ReferenceMergeResult merge = chatHandler.mergeReferencesFromSearchTool(
+                "gen-expanded",
+                "SLA与日志保留周期",
+                "search_knowledge",
+                toolResult("search_knowledge", List.of(expandedWithAnchor, expandedWithoutAnchor))
+        );
+
+        assertEquals(Map.of(1, 1, 2, 2), merge.referenceNumberByToolIndex());
+        assertEquals(2, merge.totalReferenceCount());
+
+        ChatHandler.ReferenceInfo ref1 = chatHandler.getReferenceDetail("gen-expanded", 1);
+        assertNotNull(ref1);
+        assertEquals("md5-parent-1", ref1.fileMd5());
+        assertEquals("sla-guide.pdf", ref1.fileName());
+        assertEquals(14, ref1.chunkId());
+        assertEquals(12, ref1.pageNumber());
+        assertEquals("第12页约定故障恢复SLA为15分钟", ref1.anchorText());
+        assertEquals(childText1, ref1.matchedChunkText());
+        assertEquals("第12页约定故障恢复SLA为15分钟", ref1.evidenceSnippet());
+        assertFalse(ref1.matchedChunkText().contains("父块前序章节"));
+
+        ChatHandler.ReferenceInfo ref2 = chatHandler.getReferenceDetail("gen-expanded", 2);
+        assertNotNull(ref2);
+        assertEquals("md5-parent-2", ref2.fileMd5());
+        assertEquals("audit-policy.pdf", ref2.fileName());
+        assertEquals(23, ref2.chunkId());
+        assertEquals(18, ref2.pageNumber());
+        assertEquals(null, ref2.anchorText());
+        assertEquals(childText2, ref2.matchedChunkText());
+        assertEquals(childText2, ref2.evidenceSnippet());
+        assertFalse(ref2.matchedChunkText().contains("无关父块前文段落"));
+        assertFalse(ref2.evidenceSnippet().contains("无关父块前文段落"));
+
+        ArgumentCaptor<Map<String, Map<String, Object>>> captor = ArgumentCaptor.forClass(Map.class);
+        verify(chatGenerationStateService).updateReferenceMappings(eq("gen-expanded"), captor.capture());
+        Map<String, Object> serializedRef1 = captor.getValue().get("1");
+        assertEquals("md5-parent-1", serializedRef1.get("fileMd5"));
+        assertEquals(14, serializedRef1.get("chunkId"));
+        assertEquals(12, serializedRef1.get("pageNumber"));
+        assertEquals("第12页约定故障恢复SLA为15分钟", serializedRef1.get("anchorText"));
+        assertEquals(childText1, serializedRef1.get("matchedChunkText"));
     }
 
     private AgentToolRegistry.ToolExecutionResult toolResult(String toolName, List<SearchResult> results) {

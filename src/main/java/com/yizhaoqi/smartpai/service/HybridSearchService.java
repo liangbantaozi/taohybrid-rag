@@ -55,6 +55,9 @@ public class HybridSearchService {
     @Autowired
     private FileUploadRepository fileUploadRepository;
 
+    @Autowired(required = false)
+    private RetrievalContextExpander retrievalContextExpander;
+
     @Value("${elasticsearch.index-name:knowledge_base}")
     private String knowledgeIndexName;
 
@@ -68,15 +71,21 @@ public class HybridSearchService {
      * @return 搜索结果列表
      */
     public List<SearchResult> searchWithPermission(String query, String userId, int topK) {
+        return executeSearchWithPermission(query, userId, topK, true);
+    }
+
+    private List<SearchResult> executeSearchWithPermission(String query, String userId, int topK, boolean expandContext) {
         logger.debug("开始带权限搜索，查询: {}, 用户ID: {}", query, userId);
-        
+
+        String userDbId = null;
+        List<String> userEffectiveTags = null;
         try {
             // 获取用户有效的组织标签（包含层级关系）
-            List<String> userEffectiveTags = getUserEffectiveOrgTags(userId);
+            userEffectiveTags = getUserEffectiveOrgTags(userId);
             logger.debug("用户 {} 的有效组织标签: {}", userId, userEffectiveTags);
 
             // 获取用户的数据库ID用于权限过滤
-            String userDbId = getUserDbId(userId);
+            userDbId = getUserDbId(userId);
             logger.debug("用户 {} 的数据库ID: {}", userId, userDbId);
 
             // 生成查询向量
@@ -85,25 +94,30 @@ public class HybridSearchService {
             // 如果向量生成失败，仅使用文本匹配
             if (queryVector == null) {
                 logger.warn("向量生成失败，仅使用文本匹配进行搜索");
-                return textOnlySearchWithPermission(query, userDbId, userEffectiveTags, topK);
+                List<SearchResult> fallbackResults = textOnlySearchWithPermission(query, userDbId, userEffectiveTags, topK);
+                return expandContext
+                        ? expandResultsIfAvailable(fallbackResults, userDbId, userEffectiveTags)
+                        : fallbackResults;
             }
 
             logger.debug("向量生成成功，开始执行混合搜索 KNN");
 
+            final String finalUserDbId = userDbId;
+            final List<String> finalUserEffectiveTags = userEffectiveTags;
             Query accessFilter = Query.of(f -> f.bool(bf -> bf
                     // 条件1: 用户可访问自己的文档
-                    .should(s1 -> s1.term(t -> t.field("userId").value(userDbId)))
+                    .should(s1 -> s1.term(t -> t.field("userId").value(finalUserDbId)))
                     // 条件2: 公开文档
                     .should(s2 -> s2.term(t -> t.field("public").value(true)))
                     // 条件3: 组织标签
                     .should(s3 -> {
-                        if (userEffectiveTags.isEmpty()) {
+                        if (finalUserEffectiveTags.isEmpty()) {
                             return s3.matchNone(mn -> mn);
-                        } else if (userEffectiveTags.size() == 1) {
-                            return s3.term(t -> t.field("orgTag").value(userEffectiveTags.get(0)));
+                        } else if (finalUserEffectiveTags.size() == 1) {
+                            return s3.term(t -> t.field("orgTag").value(finalUserEffectiveTags.get(0)));
                         } else {
                             return s3.bool(inner -> {
-                                userEffectiveTags.forEach(tag -> inner.should(sh2 -> sh2.term(t -> t.field("orgTag").value(tag))));
+                                finalUserEffectiveTags.forEach(tag -> inner.should(sh2 -> sh2.term(t -> t.field("orgTag").value(tag))));
                                 return inner;
                             });
                         }
@@ -165,20 +179,28 @@ public class HybridSearchService {
                                 hit.source().getPageNumber(),
                                 hit.source().getAnchorText(),
                                 "HYBRID",
-                                hit.source().getTextContent()
+                                hit.source().getTextContent(),
+                                hit.source().getParentChunkId()
                         );
                     })
                     .toList();
 
             logger.debug("返回搜索结果数量: {}", results.size());
             attachFileNames(results);
-            return results;
+            return expandContext
+                    ? expandResultsIfAvailable(results, userDbId, userEffectiveTags)
+                    : results;
         } catch (Exception e) {
             logger.error("带权限的搜索失败", e);
             // 发生异常时尝试使用纯文本搜索作为后备方案
             try {
                 logger.info("尝试使用纯文本搜索作为后备方案");
-                return textOnlySearchWithPermission(query, getUserDbId(userId), getUserEffectiveOrgTags(userId), topK);
+                String fallbackUserDbId = userDbId != null ? userDbId : getUserDbId(userId);
+                List<String> fallbackTags = userEffectiveTags != null ? userEffectiveTags : getUserEffectiveOrgTags(userId);
+                List<SearchResult> fallbackResults = textOnlySearchWithPermission(query, fallbackUserDbId, fallbackTags, topK);
+                return expandContext
+                        ? expandResultsIfAvailable(fallbackResults, fallbackUserDbId, fallbackTags)
+                        : fallbackResults;
             } catch (Exception fallbackError) {
                 logger.error("后备搜索也失败", fallbackError);
                 return Collections.emptyList();
@@ -234,7 +256,8 @@ public class HybridSearchService {
                         return new SearchResult(
                                 hit.source().getFileMd5(), hit.source().getChunkId(), hit.source().getTextContent(), hit.score(),
                                 hit.source().getUserId(), hit.source().getOrgTag(), hit.source().isPublic(), null,
-                                hit.source().getPageNumber(), hit.source().getAnchorText(), "VECTOR", hit.source().getTextContent());
+                                hit.source().getPageNumber(), hit.source().getAnchorText(), "VECTOR", hit.source().getTextContent(),
+                                hit.source().getParentChunkId());
                     })
                     .toList();
             attachFileNames(results);
@@ -247,7 +270,7 @@ public class HybridSearchService {
 
     /** Returns the best chunk per source file for document-level retrieval evaluation. */
     public List<SearchResult> searchDistinctFilesWithPermission(String query, String userId, int topK) {
-        return distinctByFileMd5(searchWithPermission(query, userId, evaluationCandidateSize(topK)), topK);
+        return distinctByFileMd5(executeSearchWithPermission(query, userId, evaluationCandidateSize(topK), false), topK);
     }
 
     /** Returns the best BM25 chunk per source file for document-level retrieval evaluation. */
@@ -385,7 +408,8 @@ public class HybridSearchService {
                                 hit.source().getPageNumber(),
                                 hit.source().getAnchorText(),
                                 "TEXT_ONLY",
-                                hit.source().getTextContent()
+                                hit.source().getTextContent(),
+                                hit.source().getParentChunkId()
                         );
                     })
                     .toList();
@@ -461,7 +485,8 @@ public class HybridSearchService {
                                 hit.source().getPageNumber(),
                                 hit.source().getAnchorText(),
                                 "HYBRID",
-                                hit.source().getTextContent()
+                                hit.source().getTextContent(),
+                                hit.source().getParentChunkId()
                         );
                     })
                     .toList();
@@ -509,7 +534,8 @@ public class HybridSearchService {
                             hit.source().getPageNumber(),
                             hit.source().getAnchorText(),
                             "TEXT_ONLY",
-                            hit.source().getTextContent()
+                            hit.source().getTextContent(),
+                            hit.source().getParentChunkId()
                     );
                 })
                 .toList();
@@ -596,6 +622,15 @@ public class HybridSearchService {
             logger.error("获取用户数据库ID失败: {}", e.getMessage(), e);
             throw new RuntimeException("获取用户数据库ID失败", e);
         }
+    }
+
+    private List<SearchResult> expandResultsIfAvailable(List<SearchResult> results,
+                                                        String userDbId,
+                                                        List<String> userEffectiveTags) {
+        if (retrievalContextExpander == null || results == null || results.isEmpty()) {
+            return results;
+        }
+        return retrievalContextExpander.expand(results, userDbId, userEffectiveTags);
     }
 
     private void attachFileNames(List<SearchResult> results) {

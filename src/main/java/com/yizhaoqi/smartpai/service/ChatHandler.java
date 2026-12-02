@@ -5,8 +5,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.entity.SearchResult;
 import com.yizhaoqi.smartpai.exception.RateLimitExceededException;
+import com.yizhaoqi.smartpai.service.chunk.ChunkingProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -44,7 +46,8 @@ import java.util.regex.Pattern;
 public class ChatHandler {
 
     private static final Logger logger = LoggerFactory.getLogger(ChatHandler.class);
-    private static final int MAX_CONTEXT_SNIPPET_LEN = 300;
+    private static final int DEFAULT_MAX_CONTEXT_SNIPPET_LEN = 1800;
+    private static final int DEFAULT_MAX_CONTEXT_TOTAL_LEN = 6000;
     private static final int MAX_MATCHED_CHUNK_LEN = 800;
     private static final int MAX_EVIDENCE_SNIPPET_LEN = 160;
     private static final int GENERATION_COMPLETION_TIMEOUT_SECONDS = 120;
@@ -63,6 +66,9 @@ public class ChatHandler {
     private final GraphQueryIntentService graphQueryIntentService;
     private final ThreadPoolTaskExecutor chatMonitorExecutor;
     private final ObjectMapper objectMapper;
+
+    @Autowired(required = false)
+    private ChunkingProperties chunkingProperties;
     
     // 用于存储每次生成任务的完整响应
     private final Map<String, StringBuilder> responseBuilders = new ConcurrentHashMap<>();
@@ -1133,13 +1139,25 @@ public class ChatHandler {
         // 创建当前生成任务的引用映射
         Map<Integer, ReferenceInfo> referenceMapping = new HashMap<>();
 
+        int maxSnippetLen = resolveMaxContextSnippetLen();
+        int maxTotalLen = resolveMaxContextTotalLen();
+        int usedContextChars = 0;
+
         StringBuilder context = new StringBuilder();
         for (int i = 0; i < searchResults.size(); i++) {
             SearchResult result = searchResults.get(i);
-            String snippet = result.getTextContent();
-            if (snippet.length() > MAX_CONTEXT_SNIPPET_LEN) {
-                snippet = snippet.substring(0, MAX_CONTEXT_SNIPPET_LEN) + "…";
+            if (result == null) {
+                continue;
             }
+            int remainingBudget = maxTotalLen - usedContextChars;
+            if (remainingBudget <= 0) {
+                break;
+            }
+            String snippet = limitContextText(
+                    resolveContextText(result),
+                    Math.min(maxSnippetLen, remainingBudget)
+            );
+            usedContextChars += snippet.length();
             String fileLabel = result.getFileName() != null ? result.getFileName() : "unknown";
             String fileMd5 = result.getFileMd5();
 
@@ -1168,6 +1186,47 @@ public class ChatHandler {
         logger.info("保存生成任务 {} 的引用映射，共 {} 条: {}", generationId, referenceMapping.size(), referenceMapping);
 
         return context.toString();
+    }
+
+    private int resolveMaxContextSnippetLen() {
+        if (chunkingProperties != null && chunkingProperties.getRetrievalContextMaxSnippetLength() > 0) {
+            return chunkingProperties.getRetrievalContextMaxSnippetLength();
+        }
+        return DEFAULT_MAX_CONTEXT_SNIPPET_LEN;
+    }
+
+    private int resolveMaxContextTotalLen() {
+        if (chunkingProperties != null && chunkingProperties.getRetrievalContextMaxTotalLength() > 0) {
+            return chunkingProperties.getRetrievalContextMaxTotalLength();
+        }
+        return DEFAULT_MAX_CONTEXT_TOTAL_LEN;
+    }
+
+    private String resolveContextText(SearchResult result) {
+        if (result == null) {
+            return "";
+        }
+        if (result.getTextContent() != null && !result.getTextContent().isBlank()) {
+            return result.getTextContent();
+        }
+        return result.getMatchedChunkText() != null ? result.getMatchedChunkText() : "";
+    }
+
+    private String limitContextText(String text, int maxChars) {
+        if (text == null || maxChars <= 0) {
+            return "";
+        }
+        if (text.length() <= maxChars) {
+            return text;
+        }
+        if (maxChars == 1) {
+            return "…";
+        }
+        int cut = maxChars - 1;
+        if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+            cut--;
+        }
+        return text.substring(0, cut) + "…";
     }
 
     private void sendGenerationStart(String userId, String generationId, String conversationId) {

@@ -1,5 +1,6 @@
 package com.yizhaoqi.smartpai.config;
 
+import co.elastic.clients.elasticsearch._types.mapping.Property;
 import co.elastic.clients.transport.endpoints.BooleanResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -14,8 +15,8 @@ import org.apache.http.ConnectionClosedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
+import java.io.IOException;
 import java.io.StringReader;
 import java.net.ConnectException;
 import java.util.ArrayList;
@@ -29,6 +30,7 @@ import java.util.Locale;
 public class EsIndexInitializer implements CommandLineRunner {
 
     private static final Logger logger = LoggerFactory.getLogger(EsIndexInitializer.class);
+    private static final String PARENT_CHUNK_ID_FIELD = "parentChunkId";
 
     @Autowired
     private ElasticsearchClient esClient;
@@ -88,7 +90,28 @@ public class EsIndexInitializer implements CommandLineRunner {
         if (!existsResponse.value()) {
             createIndex();
         } else {
-            logger.info("索引 '{}' 已存在", knowledgeIndexName);
+            ensureParentChunkMapping();
+        }
+    }
+
+    private void ensureParentChunkMapping() throws IOException {
+        var mappings = esClient.indices().getMapping(r -> r.index(knowledgeIndexName)).result();
+        List<String> missing = new ArrayList<>();
+        for (var entry : mappings.entrySet()) {
+            Property parentChunkId = entry.getValue().mappings().properties().get(PARENT_CHUNK_ID_FIELD);
+            if (parentChunkId == null) {
+                missing.add(entry.getKey());
+            } else if (!parentChunkId.isLong()) {
+                throw new IllegalStateException("索引 '" + entry.getKey() + "' 的 parentChunkId 字段不是 long 类型");
+            }
+        }
+        if (!missing.isEmpty()) {
+            var response = esClient.indices().putMapping(r -> r.index(missing)
+                    .properties(PARENT_CHUNK_ID_FIELD, p -> p.long_(field -> field)));
+            if (!response.acknowledged()) {
+                throw new IllegalStateException("未收到 parentChunkId 索引映射更新确认: " + missing);
+            }
+            logger.info("已为现有索引添加 parentChunkId 映射: {}", missing);
         }
     }
 

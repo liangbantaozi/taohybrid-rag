@@ -1,6 +1,7 @@
 package com.yizhaoqi.smartpai.entity;
 
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 /**
@@ -13,6 +14,8 @@ public class EsDocument {
     private String id;             // 文档唯一标识
     private String fileMd5;        // 文件指纹
     private Integer chunkId;       // 文本分块序号
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Long parentChunkId;    // 父块的 vectorId
     private String textContent;    // 文本内容
     private Integer pageNumber;    // PDF 页码
     private String anchorText;     // 页内定位锚点
@@ -35,9 +38,17 @@ public class EsDocument {
                      Integer pageNumber, String anchorText,
                      float[] vector, String modelVersion, 
                      String userId, String orgTag, boolean isPublic) {
+        this(id, fileMd5, chunkId, content, pageNumber, anchorText, vector, modelVersion, userId, orgTag, isPublic, null);
+    }
+
+    public EsDocument(String id, String fileMd5, int chunkId, String content,
+                     Integer pageNumber, String anchorText,
+                     float[] vector, String modelVersion,
+                     String userId, String orgTag, boolean isPublic, Long parentChunkId) {
         this.id = id;
         this.fileMd5 = fileMd5;
         this.chunkId = chunkId;
+        this.parentChunkId = parentChunkId;
         this.textContent = content;
         this.pageNumber = pageNumber;
         this.anchorText = anchorText;

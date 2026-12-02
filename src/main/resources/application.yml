@@ -139,6 +139,10 @@ file:
     chunk-size: 512
     overlap-size: 100
     min-chunk-size: 100
+    retrieval-context-max-parent-length: 2400
+    retrieval-context-max-snippet-length: 1800
+    retrieval-context-max-total-length: 6000
+    retrieval-neighbor-window: 1
     buffer-size: 8192
     max-memory-threshold: 0.8
     pdf:
