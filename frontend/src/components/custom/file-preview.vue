@@ -163,6 +163,8 @@ interface Props {
   fileName: string;
   fileMd5?: string;
   pageNumber?: number;
+  pageStart?: number;
+  pageEnd?: number;
   anchorText?: string;
   searchText?: string;
   retrievalMode?: Api.Chat.ReferenceEvidence['retrievalMode'];
@@ -227,7 +229,17 @@ const displayScore = computed(() => {
   return props.score.toFixed(3);
 });
 const displayPage = computed(() => sourcePageNumber.value || props.pageNumber || undefined);
-const displayPageLabel = computed(() => (displayPage.value ? `第 ${displayPage.value} 页` : ''));
+const displayPageLabel = computed(() => {
+  const hasCrossPageRange = Boolean(
+    props.pageStart && props.pageEnd && props.pageStart > 0 && props.pageStart < props.pageEnd
+  );
+  if (hasCrossPageRange) {
+    return displayPage.value
+      ? `第 ${displayPage.value} 页（上下文覆盖第 ${props.pageStart}-${props.pageEnd} 页）`
+      : `上下文覆盖第 ${props.pageStart}-${props.pageEnd} 页`;
+  }
+  return displayPage.value ? `第 ${displayPage.value} 页` : '';
+});
 const displayScoreLabel = computed(() => (displayScore.value ? `相关分数 ${displayScore.value}` : ''));
 const headerMetaLine = computed(() => {
   if (previewType.value === 'pdf') {

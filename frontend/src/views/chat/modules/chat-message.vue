@@ -171,7 +171,7 @@ function processSourceLinks(text: string): string {
   // (来源#1: test.pdf | 第5页; 来源#2: other.pdf | 第8页)
   const entryBoundary = '(?=\\s*(?:[;；,，、。！？!?\\)）]|$))';
   const pagePattern = new RegExp(
-    `来源#(\\d+):\\s*([^|;；,，、。！？!?\\n\\r]+?)\\s*\\|\\s*第(\\d+)页${entryBoundary}`,
+    `来源#(\\d+):\\s*([^|;；,，、。！？!?\\n\\r]+?)\\s*\\|\\s*第\\s*(\\d+)(?:\\s*[-–—~～至]\\s*(\\d+))?\\s*页${entryBoundary}`,
     'g'
   );
   const md5Pattern = new RegExp(
@@ -183,10 +183,11 @@ function processSourceLinks(text: string): string {
     'g'
   );
 
-  let processedText = text.replace(pagePattern, (_match, sourceNum, fileName, pageNum) => {
+  let processedText = text.replace(pagePattern, (_match, sourceNum, fileName, startPage, endPage?: string) => {
+    const pageLabel = endPage ? `${startPage}-${endPage}` : startPage;
     return createSourceLink(sourceNum, fileName, {
-      pageNumber: parseInt(pageNum, 10),
-      displayName: `${fileName.trim()} (第${pageNum}页)`
+      pageNumber: endPage ? undefined : parseInt(startPage, 10),
+      displayName: `${fileName.trim()} (第${pageLabel}页)`
     });
   });
 
@@ -239,6 +240,8 @@ function openReferencePreviewPage(payload: {
   fileName: string;
   fileMd5?: string | null;
   pageNumber?: number | null;
+  pageStart?: number | null;
+  pageEnd?: number | null;
   anchorText?: string | null;
   sessionId?: string;
   referenceNumber: number;
@@ -318,6 +321,8 @@ async function handleSourceFileClick(fileInfo: {
         fileName: persistedDetail.fileName || fileName,
         fileMd5: persistedDetail.fileMd5,
         pageNumber: persistedDetail.pageNumber,
+        pageStart: persistedDetail.pageStart,
+        pageEnd: persistedDetail.pageEnd,
         anchorText: clickedAnchorText || persistedDetail.anchorText || '',
         retrievalMode: persistedDetail.retrievalMode,
         retrievalLabel: persistedDetail.retrievalLabel,
@@ -337,6 +342,8 @@ async function handleSourceFileClick(fileInfo: {
       fileName: detail?.fileName || fileName,
       fileMd5: targetMd5,
       pageNumber: detail?.pageNumber,
+      pageStart: detail?.pageStart,
+      pageEnd: detail?.pageEnd,
       anchorText: clickedAnchorText || detail?.anchorText || '',
       retrievalMode: detail?.retrievalMode,
       retrievalLabel: detail?.retrievalLabel,

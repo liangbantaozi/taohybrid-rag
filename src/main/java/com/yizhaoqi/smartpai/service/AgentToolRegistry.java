@@ -31,6 +31,7 @@ public class AgentToolRegistry {
     private static final int MAX_SEARCH_DOCS = 20;
     private static final int DEFAULT_MAX_CONTEXT_SNIPPET_CHARS = 1800;
     private static final int DEFAULT_MAX_CONTEXT_TOTAL_CHARS = 6000;
+    private static final int DEFAULT_MIN_CONTEXT_RETAIN_CHARS = 120;
 
     private final HybridSearchService hybridSearchService;
     private final GraphSearchService graphSearchService;
@@ -316,7 +317,9 @@ public class AgentToolRegistry {
 
         int maxSnippetChars = resolveMaxContextSnippetChars();
         int maxTotalChars = resolveMaxContextTotalChars();
+        int minRetainChars = resolveMinContextRetainChars();
         int usedContextChars = 0;
+        int outputCount = 0;
 
         StringBuilder output = new StringBuilder("检索到 ").append(results.size()).append(" 个知识库片段。")
                 .append("请基于这些片段回答用户问题；不得声称知识库暂无相关信息。")
@@ -330,8 +333,18 @@ public class AgentToolRegistry {
             if (remainingBudget <= 0) {
                 break;
             }
-            String limitedText = limitText(resolveContextText(result), Math.min(maxSnippetChars, remainingBudget));
+            String rawText = resolveContextText(result);
+            if (rawText.length() > remainingBudget
+                    && outputCount > 0
+                    && minRetainChars > 0
+                    && remainingBudget < minRetainChars) {
+                break;
+            }
+            String limitedText = limitText(rawText, Math.min(maxSnippetChars, remainingBudget));
             usedContextChars += limitedText.length();
+            if (!limitedText.isEmpty()) {
+                outputCount++;
+            }
 
             output.append("\n\n[").append(i + 1).append("] ");
             if (result.getFileName() != null && !result.getFileName().isBlank()) {
@@ -341,6 +354,9 @@ public class AgentToolRegistry {
                     .append(", chunkId=").append(result.getChunkId());
             if (result.getPageNumber() != null) {
                 output.append(", page=").append(result.getPageNumber());
+            }
+            if (hasCrossPageRange(result)) {
+                output.append(", pages=").append(result.getPageStart()).append("-").append(result.getPageEnd());
             }
             if (result.getScore() != null) {
                 output.append(", score=").append(String.format(Locale.ROOT, "%.4f", result.getScore()));
@@ -419,6 +435,21 @@ public class AgentToolRegistry {
             return chunkingProperties.getRetrievalContextMaxTotalLength();
         }
         return DEFAULT_MAX_CONTEXT_TOTAL_CHARS;
+    }
+
+    private int resolveMinContextRetainChars() {
+        if (chunkingProperties != null) {
+            return Math.max(0, chunkingProperties.getRetrievalContextMinRetainLength());
+        }
+        return DEFAULT_MIN_CONTEXT_RETAIN_CHARS;
+    }
+
+    private boolean hasCrossPageRange(SearchResult result) {
+        return result != null
+                && result.getPageStart() != null
+                && result.getPageEnd() != null
+                && result.getPageStart() > 0
+                && result.getPageStart() < result.getPageEnd();
     }
 
     private String resolveContextText(SearchResult result) {

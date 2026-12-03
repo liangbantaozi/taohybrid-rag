@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -48,6 +49,7 @@ public class ChatHandler {
     private static final Logger logger = LoggerFactory.getLogger(ChatHandler.class);
     private static final int DEFAULT_MAX_CONTEXT_SNIPPET_LEN = 1800;
     private static final int DEFAULT_MAX_CONTEXT_TOTAL_LEN = 6000;
+    private static final int DEFAULT_MIN_CONTEXT_RETAIN_LEN = 120;
     private static final int MAX_MATCHED_CHUNK_LEN = 800;
     private static final int MAX_EVIDENCE_SNIPPET_LEN = 160;
     private static final int GENERATION_COMPLETION_TIMEOUT_SECONDS = 120;
@@ -494,7 +496,12 @@ public class ChatHandler {
                 resolveRetrievalMode(duplicate.getRetrievalMode(), toolName)
         );
         String mergedSourceTool = appendDistinctToken(existing.sourceTool(), toolName);
-        if (sameText(existing.retrievalMode(), mergedRetrievalMode) && sameText(existing.sourceTool(), mergedSourceTool)) {
+        Integer mergedPageStart = mergeMinInteger(existing.pageStart(), duplicate.getPageStart());
+        Integer mergedPageEnd = mergeMaxInteger(existing.pageEnd(), duplicate.getPageEnd());
+        if (sameText(existing.retrievalMode(), mergedRetrievalMode)
+                && sameText(existing.sourceTool(), mergedSourceTool)
+                && Objects.equals(existing.pageStart(), mergedPageStart)
+                && Objects.equals(existing.pageEnd(), mergedPageEnd)) {
             return existing;
         }
         return new ReferenceInfo(
@@ -509,8 +516,30 @@ public class ChatHandler {
                 existing.evidenceSnippet(),
                 existing.score(),
                 existing.chunkId(),
-                mergedSourceTool
+                mergedSourceTool,
+                mergedPageStart,
+                mergedPageEnd
         );
+    }
+
+    private Integer mergeMinInteger(Integer left, Integer right) {
+        if (left == null) {
+            return right;
+        }
+        if (right == null) {
+            return left;
+        }
+        return Math.min(left, right);
+    }
+
+    private Integer mergeMaxInteger(Integer left, Integer right) {
+        if (left == null) {
+            return right;
+        }
+        if (right == null) {
+            return left;
+        }
+        return Math.max(left, right);
     }
 
     private String appendDistinctToken(String existing, String incoming) {
@@ -1116,6 +1145,8 @@ public class ChatHandler {
             item.put("fileMd5", detail.fileMd5());
             item.put("fileName", detail.fileName());
             item.put("pageNumber", detail.pageNumber());
+            item.put("pageStart", detail.pageStart());
+            item.put("pageEnd", detail.pageEnd());
             item.put("anchorText", detail.anchorText());
             item.put("retrievalMode", detail.retrievalMode());
             item.put("retrievalLabel", detail.retrievalLabel());
@@ -1130,7 +1161,7 @@ public class ChatHandler {
         return serialized;
     }
 
-    private String buildContext(List<SearchResult> searchResults, String generationId, String userMessage) {
+    String buildContext(List<SearchResult> searchResults, String generationId, String userMessage) {
         if (searchResults == null || searchResults.isEmpty()) {
             // 返回空字符串，让 LLM provider 按"无检索结果"逻辑处理
             return "";
@@ -1141,7 +1172,9 @@ public class ChatHandler {
 
         int maxSnippetLen = resolveMaxContextSnippetLen();
         int maxTotalLen = resolveMaxContextTotalLen();
+        int minRetainLen = resolveMinContextRetainLen();
         int usedContextChars = 0;
+        int outputCount = 0;
 
         StringBuilder context = new StringBuilder();
         for (int i = 0; i < searchResults.size(); i++) {
@@ -1153,19 +1186,29 @@ public class ChatHandler {
             if (remainingBudget <= 0) {
                 break;
             }
+            String rawText = resolveContextText(result);
+            if (rawText.length() > remainingBudget
+                    && outputCount > 0
+                    && minRetainLen > 0
+                    && remainingBudget < minRetainLen) {
+                break;
+            }
             String snippet = limitContextText(
-                    resolveContextText(result),
+                    rawText,
                     Math.min(maxSnippetLen, remainingBudget)
             );
             usedContextChars += snippet.length();
+            if (!snippet.isEmpty()) {
+                outputCount++;
+            }
             String fileLabel = result.getFileName() != null ? result.getFileName() : "unknown";
             String fileMd5 = result.getFileMd5();
 
-            // 格式：[1] (test1.txt | 第5页) 文件内容... 或 [1] (test1.txt) 文件内容...
-            // 有页码时显示页码，方便AI引用
-            Integer pageNum = result.getPageNumber();
-            if (pageNum != null && pageNum > 0) {
-                context.append(String.format("[%d] (%s | 第%d页) %s\n", i + 1, fileLabel, pageNum, snippet));
+            // 格式：[1] (test1.txt | 第5页) 文件内容... / [1] (test1.txt | 第5页，上下文覆盖第3-6页) 文件内容... / [1] (test1.txt) 文件内容...
+            // 有页码或跨页区间时显示页码信息，方便AI引用
+            String pageLabel = formatContextPageLabel(result);
+            if (pageLabel != null) {
+                context.append(String.format("[%d] (%s | %s) %s\n", i + 1, fileLabel, pageLabel, snippet));
             } else {
                 context.append(String.format("[%d] (%s) %s\n", i + 1, fileLabel, snippet));
             }
@@ -1200,6 +1243,31 @@ public class ChatHandler {
             return chunkingProperties.getRetrievalContextMaxTotalLength();
         }
         return DEFAULT_MAX_CONTEXT_TOTAL_LEN;
+    }
+
+    private int resolveMinContextRetainLen() {
+        if (chunkingProperties != null) {
+            return Math.max(0, chunkingProperties.getRetrievalContextMinRetainLength());
+        }
+        return DEFAULT_MIN_CONTEXT_RETAIN_LEN;
+    }
+
+    private String formatContextPageLabel(SearchResult result) {
+        Integer pageNum = result.getPageNumber();
+        Integer pageStart = result.getPageStart();
+        Integer pageEnd = result.getPageEnd();
+        boolean hasValidPageNum = pageNum != null && pageNum > 0;
+        boolean hasCrossPageRange = pageStart != null && pageEnd != null && pageStart > 0 && pageStart < pageEnd;
+        if (hasValidPageNum && hasCrossPageRange) {
+            return String.format("第%d页，上下文覆盖第%d-%d页", pageNum, pageStart, pageEnd);
+        }
+        if (hasValidPageNum) {
+            return String.format("第%d页", pageNum);
+        }
+        if (hasCrossPageRange) {
+            return String.format("第%d-%d页", pageStart, pageEnd);
+        }
+        return null;
     }
 
     private String resolveContextText(SearchResult result) {
@@ -1416,7 +1484,7 @@ public class ChatHandler {
             referenceMap.put(Integer.parseInt(entry.getKey()), new ReferenceInfo(
                     (String) item.get("fileMd5"),
                     (String) item.get("fileName"),
-                    item.get("pageNumber") instanceof Number number ? number.intValue() : null,
+                    toNullableInteger(item.get("pageNumber")),
                     (String) item.get("anchorText"),
                     (String) item.get("retrievalMode"),
                     (String) item.get("retrievalLabel"),
@@ -1424,11 +1492,23 @@ public class ChatHandler {
                     (String) item.get("matchedChunkText"),
                     (String) item.get("evidenceSnippet"),
                     item.get("score") instanceof Number number ? number.doubleValue() : null,
-                    item.get("chunkId") instanceof Number number ? number.intValue() : null,
-                    (String) item.get("sourceTool")
+                    toNullableInteger(item.get("chunkId")),
+                    (String) item.get("sourceTool"),
+                    toNullableInteger(item.get("pageStart")),
+                    toNullableInteger(item.get("pageEnd"))
             ));
         }
         return referenceMap;
+    }
+
+    private Integer toNullableInteger(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value instanceof String str && !str.isBlank()) {
+            return parseInteger(str.trim());
+        }
+        return null;
     }
 
     private ReferenceInfo buildReferenceInfo(SearchResult result, String fileLabel, String userMessage) {
@@ -1455,7 +1535,9 @@ public class ChatHandler {
                 evidenceSnippet,
                 result.getScore(),
                 result.getChunkId(),
-                sourceTool
+                sourceTool,
+                result.getPageStart(),
+                result.getPageEnd()
         );
     }
 
@@ -1522,8 +1604,41 @@ public class ChatHandler {
             String evidenceSnippet,
             Double score,
             Integer chunkId,
-            String sourceTool
+            String sourceTool,
+            Integer pageStart,
+            Integer pageEnd
     ) {
+        public ReferenceInfo(
+                String fileMd5,
+                String fileName,
+                Integer pageNumber,
+                String anchorText,
+                String retrievalMode,
+                String retrievalLabel,
+                String retrievalQuery,
+                String matchedChunkText,
+                String evidenceSnippet,
+                Double score,
+                Integer chunkId,
+                String sourceTool
+        ) {
+            this(
+                    fileMd5,
+                    fileName,
+                    pageNumber,
+                    anchorText,
+                    retrievalMode,
+                    retrievalLabel,
+                    retrievalQuery,
+                    matchedChunkText,
+                    evidenceSnippet,
+                    score,
+                    chunkId,
+                    sourceTool,
+                    null,
+                    null
+            );
+        }
     }
 
 }

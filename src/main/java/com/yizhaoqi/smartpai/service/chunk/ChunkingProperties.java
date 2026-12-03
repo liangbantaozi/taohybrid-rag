@@ -14,6 +14,7 @@ public class ChunkingProperties {
     private int retrievalContextMaxParentLength = 2400;
     private int retrievalContextMaxSnippetLength = 1800;
     private int retrievalContextMaxTotalLength = 6000;
+    private int retrievalContextMinRetainLength = 120;
     private int retrievalNeighborWindow = 1;
 
     public int getParentTargetSize() {
@@ -70,6 +71,14 @@ public class ChunkingProperties {
 
     public void setRetrievalContextMaxTotalLength(int retrievalContextMaxTotalLength) {
         this.retrievalContextMaxTotalLength = retrievalContextMaxTotalLength;
+    }
+
+    public int getRetrievalContextMinRetainLength() {
+        return retrievalContextMinRetainLength;
+    }
+
+    public void setRetrievalContextMinRetainLength(int retrievalContextMinRetainLength) {
+        this.retrievalContextMinRetainLength = retrievalContextMinRetainLength;
     }
 
     public int getRetrievalNeighborWindow() {

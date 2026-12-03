@@ -142,6 +142,7 @@ file:
     retrieval-context-max-parent-length: 2400
     retrieval-context-max-snippet-length: 1800
     retrieval-context-max-total-length: 6000
+    retrieval-context-min-retain-length: 120
     retrieval-neighbor-window: 1
     buffer-size: 8192
     max-memory-threshold: 0.8

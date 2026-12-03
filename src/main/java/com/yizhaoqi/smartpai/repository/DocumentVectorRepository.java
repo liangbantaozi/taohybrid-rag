@@ -24,6 +24,11 @@ public interface DocumentVectorRepository extends JpaRepository<DocumentVector, 
             + DocumentVector.PARENT + "'")
     List<DocumentVector> findParentsByVectorIdIn(@Param("vectorIds") Collection<Long> vectorIds);
 
+    @Query("select d.parentChunkId, min(d.pageNumber), max(d.pageNumber) from DocumentVector d"
+            + " where d.parentChunkId in :parentIds and d.pageNumber is not null and " + SEARCHABLE_CHUNK
+            + " group by d.parentChunkId")
+    List<Object[]> findPageRangesByParentChunkIdIn(@Param("parentIds") Collection<Long> parentIds);
+
     @Query("select d from DocumentVector d where d.fileMd5 = :fileMd5 and d.chunkId between :startChunkId and :endChunkId"
             + " and " + SEARCHABLE_CHUNK + " order by d.chunkId asc")
     List<DocumentVector> findSearchableChunksByFileMd5AndChunkIdBetweenOrderByChunkIdAsc(

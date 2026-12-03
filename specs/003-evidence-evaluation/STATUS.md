@@ -140,3 +140,37 @@ CLI 输出与独立手算一致。零分母输出 null，重复题号拒绝。�
   1. 用本次真实 A+B 数据回填并扩充本地 `docs/resume.md`（对标 6 条高密度 Agent 应用开发写法，脱敏），同时提供可直接用于校招简历的终版文案（彻底替换旧简历中查无出处的 `0.69->0.86` 和 `0.65`）；
   2. 征询用户确认后提交 `docs/chunking-ab-evaluation.md` 与 `specs/003-evidence-evaluation/STATUS.md`（并确认是否 `git push`）；
   3. 按用户意愿决定是否排期修复报告第 6 节暴露的两个小工程边界（6,000 字尾部最小保留阈值、跨页父块 `pageStart~pageEnd` 区间）或继续推进 GraphRAG 路由优化。
+
+### 2026-12-02 选项 A 两处工程边界离线交付
+
+- **基线与提交状态**：`bfeb331`（含 `aa3352c` 分块 1~5 期及 `docs/chunking-ab-evaluation.md`、`STATUS.md`）已推送至 `origin/main`；本地 `docs/resume.md` 已更新为 6 条高密度脱敏版（仍在 `.gitignore` 忽略）。本轮选项 A 全部改动共 17 个源码/测试文件 + 本文件，均留在本地工作区未提交/未推送，继续保留 `.codex/`。
+- **改动清单（三阶段子 Agent 实施 + 主对话逐阶段审查通过）**：
+  - **阶段 1（检索扩展与模型层）**：`ChunkingProperties.java`、`application.yml`（新增 `file.parsing.retrieval-context-min-retain-length: 120`）、`SearchResult.java`（新增可空 `pageStart`/`pageEnd`，兼容全部旧构造器）、`DocumentVectorRepository.java`（新增按 `parentChunkId IN` 聚合子块最小/最大页码只读查询）、`RetrievalContextExpander.java`（尾部剩余预算 `< 120` 丢弃截断碎片，天然短块与首条保留；父块批量聚合/邻近窗口按覆盖块聚合 `pageStart~pageEnd`，查询异常静默降级单页）、`RetrievalContextExpanderTest.java`。
+  - **阶段 2（问答、引用映射与接口层）**：`AgentToolRegistry.java`、`ChatHandler.java`、`DeepSeekClient.java`（三处上下文格式化器对齐 120 字符最小保留阈值，并输出跨页 `pages=Y-Z` / `上下文覆盖第Y-Z页`；`ReferenceInfo` 增量透传 `pageStart`/`pageEnd` 且兼容 12 参构造器与旧快照反序列化）、`DocumentController.java`（`/api/v1/documents/reference-detail` 增量返回 `pageStart`/`pageEnd`）、`LlmProviderRouter.java`（补充 1 句跨页引用口径提示）、`ChatHandlerReferenceMappingTest.java`、`AgentToolRegistryGraphRoutingTest.java`。
+  - **阶段 3（前端适配）**：`frontend/src/typings/api.d.ts`、`frontend/src/views/chat/modules/chat-message.vue`、`frontend/src/views/chat/modules/reference-preview-page.vue`、`frontend/src/components/custom/file-preview.vue`（增量透传 `pageStart`/`pageEnd`；单页预览跳转仍锚定 `pageNumber`，仅跨页时在元信息栏补充展示「上下文覆盖第 Y-Z 页」，历史会话无回归）。
+- **实际验证结果（日志均在 D 盘 `.tmp/option-a-fix/`）**：
+  - **通过**：
+    - 阶段 1 离线 Maven：`RetrievalContextExpanderTest` 14/14、`HybridSearchAccessControlTest` 7/9（2 真实 ES 跳过），另补充 `RagGraphRepositoryTest` 3/3 验证 Hibernate JPQL 解析通过（`stage1-maven.log`）。
+    - 阶段 2 离线 H2 定向回归（8 个测试类）：共运行 94 项、89 通过、0 失败、0 错误、5 项依赖真实 ES 默认跳过（`stage2-maven.log`）。
+    - 阶段 3 后端离线编译：`mvn -o -q -DskipTests compile` 退出码 `0`。
+    - 阶段 3 前端全量类型检查：`pnpm exec vue-tsc --noEmit --skipLibCheck` 退出码 `0`（`stage3-typecheck.log`）。
+    - 阶段 3 前端 ESLint（关闭既有环境缺失的 `prettier/prettier`）：`api.d.ts` 与 `reference-preview-page.vue` 0 error/0 warning；`file-preview.vue` 与 `chat-message.vue` 新增行 0 新增告警。
+    - `git diff --check`：退出码 `0`。
+  - **失败（既有环境配置问题）**：默认 `pnpm exec eslint ...` 因 `@soybeanjs/eslint-config` 无法解析 `prettier-plugin-jsdoc`（pnpm 未提升依赖）返回 `exit=2`，属既有环境问题（见 002 历史验收记录）。
+  - **未运行**：实时栈 `H21`/`H01`/`X01` 接口与浏览器预览抽测未运行（核查本机 `localhost:8082` 与 `localhost:9528` 当前均未监听，按规范未自行启动服务）。待本地前后端启动后可直接抽测复验，或由用户确认是否提交/推送本次改动。
+
+
+### 2026-12-03 选项 A 在线验收（部分通过）
+
+- H21：原账号和题面、topK=5，混合检索 HTTP/业务码均为 200。4 条长度为 1682、1603、1537、1177，合计 5999 字；修复前第五条 1 字碎片消失。
+- H01 / X01：在开发栈通过真实浏览器各新建一轮问答。两题首条奖学金 PDF 引用详情均为 HTTP 200，接口与 MySQL 持久化的页码一致。H01 锚定第 3 页，X01 锚定第 1 页，同一父块的四个子块覆盖第 1–4 页。旧回答的历史接口均为 200，旧映射保留原锚点、无范围；旧生成 ID 的引用详情均返回 404。
+- 刷新历史页面后，H01 可点击的单页标记打开第 3 页，显示覆盖第 1–4 页；X01 另一份 PDF 的可点击引用打开第 2 页，显示覆盖第 1–3 页。两次 preview、page-preview 均为 200，均出现 PDF 画布。
+- 验收未通过项：新 H01 的五处来源标记中，四处范围标记（第2-3页、第1-2页）显示为普通文本，仅单页标记可点。新 X01 首条来源的“第1-4页”也未生成链接，无法从该标记打开预览。现有 chat-message.vue 的 pagePattern 仅匹配单个页码。两题实时回答的点击闭环未验证通过。
+- 下一步：补齐正文页码范围识别，点击后继续使用引用映射中的 pageNumber 锚点。优先用已持久化的两条新回答验证，再补实时点击回归。当前改动未提交、未推送。
+
+### 2026-12-03 选项 A 跨页引用修复与在线验收完成
+
+- `chat-message.vue` 已将同一来源标记中的跨页页码渲染为链接。预览使用引用映射中的 `pageNumber` 定位，覆盖区间仍由 `pageStart`、`pageEnd` 提供。
+- 刷新历史页面后，原 H01 的 4 处、原 X01 的 3 处跨页标记均可识别为链接。抽点两题的奖学金 PDF，分别锚定第 3 页、第 1 页，均显示覆盖第 1–4 页。
+- 等待会话创建完成后，在真实浏览器各发送一次 H01、X01。两题实时跨页链接均可打开，锚点与 WebSocket 完成帧的引用映射一致（第 3 页、第 1 页），均显示覆盖第 1–4 页。实时和历史抽点的 `preview`、`page-preview` 均返回 200，成功渲染 PDF 画布，无浏览器页面脚本异常。此前 H21 在线验收结果见上节。
+- 前端类型检查和 5 项引用解析回归通过。默认 ESLint 仍因本地缺少 `prettier-plugin-jsdoc` 无法完成。当前改动待提交、推送。

@@ -40,6 +40,7 @@ class RetrievalContextExpanderTest {
         assertEquals(2400, defaults.getRetrievalContextMaxParentLength());
         assertEquals(1800, defaults.getRetrievalContextMaxSnippetLength());
         assertEquals(6000, defaults.getRetrievalContextMaxTotalLength());
+        assertEquals(120, defaults.getRetrievalContextMinRetainLength());
         assertEquals(1, defaults.getRetrievalNeighborWindow());
     }
 
@@ -215,6 +216,7 @@ class RetrievalContextExpanderTest {
         chunkingProperties.setRetrievalContextMaxParentLength(500);
         chunkingProperties.setRetrievalContextMaxSnippetLength(80);
         chunkingProperties.setRetrievalContextMaxTotalLength(110);
+        chunkingProperties.setRetrievalContextMinRetainLength(20);
 
         String matchedCore = "【核心命中句：必须保留在裁剪窗口中央】";
         String longParent1 = "前文铺垫信息。".repeat(15) + matchedCore + "后文补充细节。".repeat(15);
@@ -349,6 +351,222 @@ class RetrievalContextExpanderTest {
     void returnsEmptyListForNullOrEmptyHits() {
         assertTrue(expander.expand(null, "user-1", List.of("org-a")).isEmpty());
         assertTrue(expander.expand(Collections.emptyList(), "user-1", null).isEmpty());
+    }
+
+    @Test
+    void dropsTailTruncatedSnippetWhenRemainingBudgetBelowMinRetainLength() {
+        // 复现 H21：总预算 6000，前 4 条累计 5999 字符，剩余 1 字符 (< 120) 时丢弃第 5 条超预算条目
+        chunkingProperties.setRetrievalContextMaxParentLength(2400);
+        chunkingProperties.setRetrievalContextMaxSnippetLength(1800);
+        chunkingProperties.setRetrievalContextMaxTotalLength(6000);
+        chunkingProperties.setRetrievalContextMinRetainLength(120);
+
+        String p1 = "甲".repeat(1500);
+        String p2 = "乙".repeat(1500);
+        String p3 = "丙".repeat(1500);
+        String p4 = "丁".repeat(1499);
+        String p5 = "戊".repeat(400);
+
+        SearchResult hit1 = new SearchResult("md5-h1", 1, "甲".repeat(20), 0.99, "user-1", "org-a", false, "h.pdf", 1, "甲", "HYBRID", "甲".repeat(20), 901L);
+        SearchResult hit2 = new SearchResult("md5-h2", 1, "乙".repeat(20), 0.95, "user-1", "org-a", false, "h.pdf", 2, "乙", "HYBRID", "乙".repeat(20), 902L);
+        SearchResult hit3 = new SearchResult("md5-h3", 1, "丙".repeat(20), 0.91, "user-1", "org-a", false, "h.pdf", 3, "丙", "HYBRID", "丙".repeat(20), 903L);
+        SearchResult hit4 = new SearchResult("md5-h4", 1, "丁".repeat(20), 0.87, "user-1", "org-a", false, "h.pdf", 4, "丁", "HYBRID", "丁".repeat(20), 904L);
+        SearchResult hit5 = new SearchResult("md5-h5", 1, "戊".repeat(20), 0.83, "user-1", "org-a", false, "h.pdf", 5, "戊", "HYBRID", "戊".repeat(20), 905L);
+
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(901L, 902L, 903L, 904L, 905L)))
+                .thenReturn(List.of(
+                        parentDoc(901L, "md5-h1", p1, "user-1", "org-a", false),
+                        parentDoc(902L, "md5-h2", p2, "user-1", "org-a", false),
+                        parentDoc(903L, "md5-h3", p3, "user-1", "org-a", false),
+                        parentDoc(904L, "md5-h4", p4, "user-1", "org-a", false),
+                        parentDoc(905L, "md5-h5", p5, "user-1", "org-a", false)
+                ));
+
+        List<SearchResult> results = expander.expand(List.of(hit1, hit2, hit3, hit4, hit5), "user-1", List.of("org-a"));
+
+        assertEquals(4, results.size(), "剩余预算 1 字符 (< 120) 时应丢弃第 5 条，避免产生 1 字符尾部碎片");
+        int totalChars = results.stream().mapToInt(r -> r.getTextContent().length()).sum();
+        assertEquals(5999, totalChars);
+        assertTrue(results.stream().noneMatch(r -> "md5-h5".equals(r.getFileMd5())));
+    }
+
+    @Test
+    void retainsTailSnippetWhenRemainingBudgetMeetsThresholdOrNaturalShortChunkOrFirstHit() {
+        // 场景1：剩余预算 == 120 (>= 120) 时尾部条目正常裁剪保留，且保留命中子块
+        chunkingProperties.setRetrievalContextMaxParentLength(2400);
+        chunkingProperties.setRetrievalContextMaxSnippetLength(1800);
+        chunkingProperties.setRetrievalContextMaxTotalLength(320);
+        chunkingProperties.setRetrievalContextMinRetainLength(120);
+
+        String p1 = "一".repeat(200);
+        String matched2 = "【第二条关键命中句】";
+        String p2 = "前文".repeat(60) + matched2 + "后文".repeat(60);
+
+        SearchResult hit1 = new SearchResult("md5-t1", 1, "一".repeat(10), 0.95, "user-1", "org-a", false, "t1.pdf", 1, "一", "HYBRID", "一".repeat(10), 911L);
+        SearchResult hit2 = new SearchResult("md5-t2", 1, matched2, 0.90, "user-1", "org-a", false, "t2.pdf", 2, matched2, "HYBRID", matched2, 912L);
+
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(911L, 912L)))
+                .thenReturn(List.of(
+                        parentDoc(911L, "md5-t1", p1, "user-1", "org-a", false),
+                        parentDoc(912L, "md5-t2", p2, "user-1", "org-a", false)
+                ));
+
+        List<SearchResult> thresholdResults = expander.expand(List.of(hit1, hit2), "user-1", List.of("org-a"));
+        assertEquals(2, thresholdResults.size());
+        assertEquals(200, thresholdResults.get(0).getTextContent().length());
+        assertTrue(thresholdResults.get(1).getTextContent().length() <= 120);
+        assertTrue(thresholdResults.get(1).getTextContent().contains(matched2));
+
+        // 场景2：剩余预算 50 (< 120)，但尾部条目为无需截断的天然短块（30 字符），应照常保留
+        chunkingProperties.setRetrievalContextMaxTotalLength(250);
+        String naturalShortParent = "天然短块内容无需截断。".repeat(3); // 33 chars <= 50
+        SearchResult shortHit = new SearchResult("md5-t3", 1, naturalShortParent, 0.85, "user-1", "org-a", false, "t3.pdf", 3, "天然短块", "HYBRID", naturalShortParent, 913L);
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(911L, 913L)))
+                .thenReturn(List.of(
+                        parentDoc(911L, "md5-t1", p1, "user-1", "org-a", false),
+                        parentDoc(913L, "md5-t3", naturalShortParent, "user-1", "org-a", false)
+                ));
+
+        List<SearchResult> shortChunkResults = expander.expand(List.of(hit1, shortHit), "user-1", List.of("org-a"));
+        assertEquals(2, shortChunkResults.size());
+        assertEquals(naturalShortParent, shortChunkResults.get(1).getTextContent());
+
+        // 场景3：总预算 60 (< 120) 时，首条结果仍保留，不返回空列表
+        chunkingProperties.setRetrievalContextMaxTotalLength(60);
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(912L)))
+                .thenReturn(List.of(parentDoc(912L, "md5-t2", p2, "user-1", "org-a", false)));
+
+        List<SearchResult> firstHitResults = expander.expand(List.of(hit2), "user-1", List.of("org-a"));
+        assertEquals(1, firstHitResults.size());
+        assertTrue(firstHitResults.get(0).getTextContent().length() <= 60);
+        assertTrue(firstHitResults.get(0).getTextContent().contains(matched2));
+    }
+
+    @Test
+    void aggregatesCrossPageParentPageRangeWhileAnchoringChildPageNumber() {
+        String fileMd5 = "md5-cross-page-parent";
+        String childText = "第3页命中子块：跨页父块聚合验证。";
+        String parentText = "第1页前文。\n第2页衔接。\n" + childText + "\n第4页结尾总结。";
+
+        SearchResult pdfHit = new SearchResult(
+                fileMd5, 5, childText, 0.96,
+                "user-1", "org-a", false,
+                "report.pdf", 3, "第3页命中子块",
+                "HYBRID", childText, 920L
+        );
+        SearchResult nonPdfHit = new SearchResult(
+                "md5-non-pdf", 2, "普通Markdown文本块", 0.80,
+                "user-1", "org-a", false,
+                "readme.md", null, "普通Markdown",
+                "BM25", "普通Markdown文本块", null
+        );
+
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(920L)))
+                .thenReturn(List.of(parentDoc(920L, fileMd5, parentText, "user-1", "org-a", false)));
+        when(documentVectorRepository.findPageRangesByParentChunkIdIn(Set.of(920L)))
+                .thenReturn(Collections.singletonList(new Object[]{920L, 1, 4}));
+        when(documentVectorRepository.findSearchableChunksByFileMd5AndChunkIdBetweenOrderByChunkIdAsc("md5-non-pdf", 1, 3))
+                .thenReturn(Collections.emptyList());
+
+        List<SearchResult> results = expander.expand(List.of(pdfHit, nonPdfHit), "user-1", List.of("org-a"));
+
+        assertEquals(2, results.size());
+        SearchResult pdfExpanded = results.get(0);
+        assertEquals(parentText, pdfExpanded.getTextContent());
+        assertEquals(1, pdfExpanded.getPageStart());
+        assertEquals(4, pdfExpanded.getPageEnd());
+        assertEquals(3, pdfExpanded.getPageNumber(), "pageNumber 必须保持锚定命中子块页");
+        assertEquals(5, pdfExpanded.getChunkId());
+        assertEquals("第3页命中子块", pdfExpanded.getAnchorText());
+        assertEquals(childText, pdfExpanded.getMatchedChunkText());
+
+        SearchResult nonPdfExpanded = results.get(1);
+        assertNull(nonPdfExpanded.getPageNumber());
+        assertNull(nonPdfExpanded.getPageStart());
+        assertNull(nonPdfExpanded.getPageEnd());
+    }
+
+    @Test
+    void aggregatesCrossPageNeighborWindowPageRangeOnlyForCoveredChunks() {
+        chunkingProperties.setRetrievalContextMaxParentLength(40);
+        chunkingProperties.setRetrievalNeighborWindow(1);
+
+        String fileMd5 = "md5-cross-page-neighbor";
+        String chunk1Text = "第2页前邻近块内容。";
+        String chunk2Text = "第3页命中核心块内容。";
+        String chunk3Text = "第4页后邻近块内容。";
+
+        SearchResult hit = new SearchResult(
+                fileMd5, 2, chunk2Text, 0.91,
+                "user-1", "org-a", false,
+                "manual.pdf", 3, "第3页命中核心块",
+                "HYBRID", chunk2Text, 930L
+        );
+
+        DocumentVector oversizedParent = parentDoc(930L, fileMd5, "超长父块触发邻近窗口回退。".repeat(10), "user-1", "org-a", false);
+        DocumentVector c1 = childDoc(931L, fileMd5, 1, chunk1Text, 930L, "user-1", "org-a", false);
+        c1.setPageNumber(2);
+        DocumentVector c2 = childDoc(932L, fileMd5, 2, chunk2Text, 930L, "user-1", "org-a", false);
+        c2.setPageNumber(3);
+        DocumentVector c3 = childDoc(933L, fileMd5, 3, chunk3Text, 930L, "user-1", "org-a", false);
+        c3.setPageNumber(4);
+
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(930L)))
+                .thenReturn(List.of(oversizedParent));
+        when(documentVectorRepository.findSearchableChunksByFileMd5AndChunkIdBetweenOrderByChunkIdAsc(fileMd5, 1, 3))
+                .thenReturn(List.of(c1, c2, c3));
+
+        List<SearchResult> results = expander.expand(List.of(hit), "user-1", List.of("org-a"));
+
+        assertEquals(1, results.size());
+        SearchResult expanded = results.get(0);
+        assertEquals(chunk1Text + "\n" + chunk2Text + "\n" + chunk3Text, expanded.getTextContent());
+        assertEquals(2, expanded.getPageStart());
+        assertEquals(4, expanded.getPageEnd());
+        assertEquals(3, expanded.getPageNumber());
+
+        // 若因单条控长导致第4页后邻近块未被最终文本覆盖，则 pageEnd 不应包含未覆盖页
+        DocumentVector longC3 = childDoc(934L, fileMd5, 3, "第4页超长后邻近块".repeat(20), 930L, "user-1", "org-a", false);
+        longC3.setPageNumber(4);
+        chunkingProperties.setRetrievalContextMaxSnippetLength(35);
+        when(documentVectorRepository.findSearchableChunksByFileMd5AndChunkIdBetweenOrderByChunkIdAsc(fileMd5, 1, 3))
+                .thenReturn(List.of(c1, c2, longC3));
+
+        List<SearchResult> croppedResults = expander.expand(List.of(hit), "user-1", List.of("org-a"));
+        assertEquals(1, croppedResults.size());
+        SearchResult cropped = croppedResults.get(0);
+        assertEquals(3, cropped.getPageNumber());
+        assertEquals(3, cropped.getPageEnd(), "未被最终文本完整覆盖的第4页邻近块不应计入 pageEnd");
+        assertTrue(cropped.getPageStart() <= 3 && cropped.getPageStart() >= 2);
+    }
+
+    @Test
+    void degradesPageRangeToSingleHitPageWhenPageRangeQueryThrows() {
+        String fileMd5 = "md5-page-range-error";
+        String childText = "第6页命中子块：聚合异常时降级。";
+        String parentText = "父块前文。\n" + childText + "\n父块后文。";
+
+        SearchResult hit = new SearchResult(
+                fileMd5, 8, childText, 0.94,
+                "user-1", "org-a", false,
+                "spec.pdf", 6, "第6页命中子块",
+                "HYBRID", childText, 940L
+        );
+
+        when(documentVectorRepository.findParentsByVectorIdIn(Set.of(940L)))
+                .thenReturn(List.of(parentDoc(940L, fileMd5, parentText, "user-1", "org-a", false)));
+        when(documentVectorRepository.findPageRangesByParentChunkIdIn(Set.of(940L)))
+                .thenThrow(new RuntimeException("Simulated page range query failure"));
+
+        List<SearchResult> results = assertDoesNotThrow(() -> expander.expand(List.of(hit), "user-1", List.of("org-a")));
+
+        assertEquals(1, results.size());
+        SearchResult expanded = results.get(0);
+        assertEquals(parentText, expanded.getTextContent(), "页码聚合异常不应阻断父块扩展主链路");
+        assertEquals(6, expanded.getPageNumber());
+        assertEquals(6, expanded.getPageStart());
+        assertEquals(6, expanded.getPageEnd());
+        assertEquals(childText, expanded.getMatchedChunkText());
     }
 
     private DocumentVector parentDoc(Long vectorId, String fileMd5, String text,

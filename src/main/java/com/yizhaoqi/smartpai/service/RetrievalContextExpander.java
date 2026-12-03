@@ -52,11 +52,16 @@ public class RetrievalContextExpander {
         }
 
         Set<String> orgTagSet = normalizeOrgTags(effectiveOrgTags);
-        Map<Long, DocumentVector> parentById = loadParentsSafely(collectParentIds(hits));
+        Set<Long> parentIds = collectParentIds(hits);
+        Map<Long, DocumentVector> parentById = loadParentsSafely(parentIds);
+        Map<Long, PageRange> parentPageRanges = parentById.isEmpty()
+                ? Collections.emptyMap()
+                : loadParentPageRangesSafely(parentById.keySet());
 
         int maxParentLength = chunkingProperties.getRetrievalContextMaxParentLength();
         int maxSnippetLength = chunkingProperties.getRetrievalContextMaxSnippetLength();
         int maxTotalLength = chunkingProperties.getRetrievalContextMaxTotalLength();
+        int minRetainLength = Math.max(0, chunkingProperties.getRetrievalContextMinRetainLength());
 
         List<SearchResult> expandedResults = new ArrayList<>(hits.size());
         Set<ParentKey> adoptedParents = new HashSet<>();
@@ -74,7 +79,7 @@ public class RetrievalContextExpander {
             String originalChildText = resolveOriginalChildText(hit);
             ChunkKey hitChunkKey = buildChunkKey(hit);
             ParentKey adoptedParentKey = null;
-            Map<Integer, String> mergedWindowChunks = Collections.emptyMap();
+            Map<Integer, NeighborChunk> mergedWindowChunks = Collections.emptyMap();
             String candidateText = null;
 
             DocumentVector parent = (hit.getParentChunkId() != null)
@@ -111,31 +116,60 @@ public class RetrievalContextExpander {
                     break;
                 }
                 if (finalText.length() > remainingBudget) {
+                    if (!expandedResults.isEmpty() && minRetainLength > 0 && remainingBudget < minRetainLength) {
+                        break;
+                    }
                     finalText = cropAroundMatchedText(finalText, originalChildText, remainingBudget);
+                    String trimmedOriginal = trimToNull(originalChildText);
+                    if (trimmedOriginal != null
+                            && trimmedOriginal.length() <= remainingBudget
+                            && !isTextCovered(finalText, trimmedOriginal)) {
+                        finalText = trimmedOriginal;
+                    }
                     if (finalText.isEmpty() && !candidateText.isEmpty()) {
                         finalText = candidateText.substring(0, Math.min(remainingBudget, candidateText.length()));
                     }
                 }
             }
 
+            Integer pageStart = null;
+            Integer pageEnd = null;
             if (adoptedParentKey != null) {
                 adoptedParents.add(adoptedParentKey);
                 if (hitChunkKey != null && isTextCovered(finalText, originalChildText)) {
                     coveredChunkKeys.add(hitChunkKey);
                 }
+                PageRange pageRange = mergePageRange(parentPageRanges.get(hit.getParentChunkId()), hit.getPageNumber());
+                if (pageRange != null) {
+                    pageStart = pageRange.start();
+                    pageEnd = pageRange.end();
+                }
             } else if (!mergedWindowChunks.isEmpty() && hit.getFileMd5() != null) {
                 String ownerKey = normalizeOwnerKey(hit.getUserId());
-                for (Map.Entry<Integer, String> entry : mergedWindowChunks.entrySet()) {
-                    if (entry.getKey() != null && isTextCovered(finalText, entry.getValue())) {
+                Integer minPage = hit.getPageNumber();
+                Integer maxPage = hit.getPageNumber();
+                for (Map.Entry<Integer, NeighborChunk> entry : mergedWindowChunks.entrySet()) {
+                    NeighborChunk chunk = entry.getValue();
+                    if (entry.getKey() != null && chunk != null && isTextCovered(finalText, chunk.text())) {
                         coveredChunkKeys.add(new ChunkKey(hit.getFileMd5(), ownerKey, entry.getKey()));
+                        if (chunk.pageNumber() != null) {
+                            minPage = (minPage == null) ? chunk.pageNumber() : Math.min(minPage, chunk.pageNumber());
+                            maxPage = (maxPage == null) ? chunk.pageNumber() : Math.max(maxPage, chunk.pageNumber());
+                        }
                     }
                 }
-            } else if (hitChunkKey != null && isTextCovered(finalText, originalChildText)) {
-                coveredChunkKeys.add(hitChunkKey);
+                pageStart = minPage;
+                pageEnd = maxPage;
+            } else {
+                if (hitChunkKey != null && isTextCovered(finalText, originalChildText)) {
+                    coveredChunkKeys.add(hitChunkKey);
+                }
+                pageStart = hit.getPageNumber();
+                pageEnd = hit.getPageNumber();
             }
 
             usedTotalLength += finalText.length();
-            expandedResults.add(copyWithExpandedText(hit, originalChildText, finalText));
+            expandedResults.add(copyWithExpandedText(hit, originalChildText, finalText, pageStart, pageEnd));
         }
 
         return expandedResults;
@@ -186,6 +220,61 @@ public class RetrievalContextExpander {
         }
     }
 
+    private Map<Long, PageRange> loadParentPageRangesSafely(Set<Long> parentIds) {
+        if (parentIds == null || parentIds.isEmpty() || documentVectorRepository == null) {
+            return Collections.emptyMap();
+        }
+        try {
+            List<Object[]> rows = documentVectorRepository.findPageRangesByParentChunkIdIn(parentIds);
+            if (rows == null || rows.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            Map<Long, PageRange> ranges = new HashMap<>(rows.size());
+            for (Object[] row : rows) {
+                if (row == null || row.length < 3 || row[0] == null || row[1] == null || row[2] == null) {
+                    continue;
+                }
+                Long parentId = toLong(row[0]);
+                Integer minPage = toInteger(row[1]);
+                Integer maxPage = toInteger(row[2]);
+                if (parentId != null && minPage != null && maxPage != null) {
+                    ranges.put(parentId, new PageRange(Math.min(minPage, maxPage), Math.max(minPage, maxPage)));
+                }
+            }
+            return ranges;
+        } catch (RuntimeException e) {
+            logger.warn("批量查询父块页码区间失败，已降级为命中子块单页码，parentCount={}", parentIds.size(), e);
+            return Collections.emptyMap();
+        }
+    }
+
+    private PageRange mergePageRange(PageRange parentRange, Integer hitPageNumber) {
+        if (parentRange == null) {
+            return hitPageNumber != null ? new PageRange(hitPageNumber, hitPageNumber) : null;
+        }
+        if (hitPageNumber == null) {
+            return parentRange;
+        }
+        return new PageRange(
+                Math.min(parentRange.start(), hitPageNumber),
+                Math.max(parentRange.end(), hitPageNumber)
+        );
+    }
+
+    private Long toLong(Object value) {
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        return null;
+    }
+
+    private Integer toInteger(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        return null;
+    }
+
     private boolean isEligibleParent(DocumentVector parent,
                                      SearchResult hit,
                                      String userDbId,
@@ -211,7 +300,7 @@ public class RetrievalContextExpander {
         int window = Math.max(0, chunkingProperties.getRetrievalNeighborWindow());
         if (window == 0 || documentVectorRepository == null
                 || hit.getFileMd5() == null || hit.getChunkId() == null) {
-            return fallbackSingleChunk(hit.getChunkId(), originalChildText);
+            return fallbackSingleChunk(hit.getChunkId(), originalChildText, hit.getPageNumber());
         }
 
         int startChunkId = hit.getChunkId() - window;
@@ -224,14 +313,14 @@ public class RetrievalContextExpander {
         } catch (RuntimeException e) {
             logger.warn("查询邻近子块失败，已降级为原始子块上下文，fileMd5={}, chunkId={}",
                     hit.getFileMd5(), hit.getChunkId(), e);
-            return fallbackSingleChunk(hit.getChunkId(), originalChildText);
+            return fallbackSingleChunk(hit.getChunkId(), originalChildText, hit.getPageNumber());
         }
 
         if (rawNeighbors == null || rawNeighbors.isEmpty()) {
-            return fallbackSingleChunk(hit.getChunkId(), originalChildText);
+            return fallbackSingleChunk(hit.getChunkId(), originalChildText, hit.getPageNumber());
         }
 
-        TreeMap<Integer, String> orderedAuthorizedChunks = new TreeMap<>();
+        TreeMap<Integer, NeighborChunk> orderedAuthorizedChunks = new TreeMap<>();
         for (DocumentVector candidate : rawNeighbors) {
             if (!isAuthorizedForHit(candidate, hit, userDbId, orgTagSet)) {
                 continue;
@@ -241,34 +330,44 @@ public class RetrievalContextExpander {
             }
             String text = trimToNull(candidate.getTextContent());
             if (text != null) {
-                orderedAuthorizedChunks.putIfAbsent(candidate.getChunkId(), text);
+                orderedAuthorizedChunks.putIfAbsent(
+                        candidate.getChunkId(),
+                        new NeighborChunk(text, candidate.getPageNumber())
+                );
             }
         }
 
         if (orderedAuthorizedChunks.isEmpty()) {
-            return fallbackSingleChunk(hit.getChunkId(), originalChildText);
+            return fallbackSingleChunk(hit.getChunkId(), originalChildText, hit.getPageNumber());
         }
 
         String trimmedOriginal = trimToNull(originalChildText);
         if (trimmedOriginal != null) {
-            orderedAuthorizedChunks.putIfAbsent(hit.getChunkId(), trimmedOriginal);
+            orderedAuthorizedChunks.putIfAbsent(
+                    hit.getChunkId(),
+                    new NeighborChunk(trimmedOriginal, hit.getPageNumber())
+            );
         }
 
         if (orderedAuthorizedChunks.size() == 1 && orderedAuthorizedChunks.containsKey(hit.getChunkId())) {
-            return fallbackSingleChunk(hit.getChunkId(), originalChildText);
+            return fallbackSingleChunk(hit.getChunkId(), originalChildText, hit.getPageNumber());
         }
 
-        String merged = mergeOrderedChunks(orderedAuthorizedChunks.values());
+        List<String> orderedTexts = new ArrayList<>(orderedAuthorizedChunks.size());
+        for (NeighborChunk chunk : orderedAuthorizedChunks.values()) {
+            orderedTexts.add(chunk.text());
+        }
+        String merged = mergeOrderedChunks(orderedTexts);
         return new NeighborExpansion(merged, new LinkedHashMap<>(orderedAuthorizedChunks));
     }
 
-    private NeighborExpansion fallbackSingleChunk(Integer chunkId, String originalChildText) {
+    private NeighborExpansion fallbackSingleChunk(Integer chunkId, String originalChildText, Integer pageNumber) {
         String text = originalChildText != null ? originalChildText : "";
         if (chunkId == null) {
             return new NeighborExpansion(text, Collections.emptyMap());
         }
-        Map<Integer, String> single = new LinkedHashMap<>(1);
-        single.put(chunkId, text);
+        Map<Integer, NeighborChunk> single = new LinkedHashMap<>(1);
+        single.put(chunkId, new NeighborChunk(text, pageNumber));
         return new NeighborExpansion(text, single);
     }
 
@@ -438,7 +537,11 @@ public class RetrievalContextExpander {
         return (userId == null || userId.isBlank()) ? "" : userId;
     }
 
-    private SearchResult copyWithExpandedText(SearchResult hit, String originalChildText, String expandedText) {
+    private SearchResult copyWithExpandedText(SearchResult hit,
+                                              String originalChildText,
+                                              String expandedText,
+                                              Integer pageStart,
+                                              Integer pageEnd) {
         SearchResult copy = new SearchResult(
                 hit.getFileMd5(),
                 hit.getChunkId(),
@@ -452,7 +555,9 @@ public class RetrievalContextExpander {
                 hit.getAnchorText(),
                 hit.getRetrievalMode(),
                 originalChildText,
-                hit.getParentChunkId()
+                hit.getParentChunkId(),
+                pageStart,
+                pageEnd
         );
         copy.setIsPublic(hit.getIsPublic());
         return copy;
@@ -467,7 +572,13 @@ public class RetrievalContextExpander {
     private record MatchSpan(int start, int length) {
     }
 
-    private record NeighborExpansion(String mergedText, Map<Integer, String> includedChunks) {
+    private record PageRange(int start, int end) {
+    }
+
+    private record NeighborChunk(String text, Integer pageNumber) {
+    }
+
+    private record NeighborExpansion(String mergedText, Map<Integer, NeighborChunk> includedChunks) {
         NeighborExpansion {
             mergedText = Objects.requireNonNullElse(mergedText, "");
             includedChunks = includedChunks != null ? includedChunks : Collections.emptyMap();

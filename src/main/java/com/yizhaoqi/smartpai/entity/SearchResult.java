@@ -17,6 +17,8 @@ public class SearchResult {
     private String retrievalMode; // 召回方式
     private String matchedChunkText; // 命中的 chunk 原文
     private Long parentChunkId; // 所属父块ID（document_vectors.vector_id）
+    private Integer pageStart; // 扩展上下文覆盖起始页码（可空）
+    private Integer pageEnd; // 扩展上下文覆盖结束页码（可空）
 
     public SearchResult(String fileMd5, Integer chunkId, String textContent, Double score) {
         this(fileMd5, chunkId, textContent, score, null, null, false, null, null, null, null, null, null);
@@ -49,6 +51,14 @@ public class SearchResult {
     public SearchResult(String fileMd5, Integer chunkId, String textContent, Double score, String userId, String orgTag,
                         boolean isPublic, String fileName, Integer pageNumber, String anchorText,
                         String retrievalMode, String matchedChunkText, Long parentChunkId) {
+        this(fileMd5, chunkId, textContent, score, userId, orgTag, isPublic, fileName, pageNumber, anchorText,
+                retrievalMode, matchedChunkText, parentChunkId, null, null);
+    }
+
+    public SearchResult(String fileMd5, Integer chunkId, String textContent, Double score, String userId, String orgTag,
+                        boolean isPublic, String fileName, Integer pageNumber, String anchorText,
+                        String retrievalMode, String matchedChunkText, Long parentChunkId,
+                        Integer pageStart, Integer pageEnd) {
         this.fileMd5 = fileMd5;
         this.chunkId = chunkId;
         this.textContent = textContent;
@@ -62,5 +72,7 @@ public class SearchResult {
         this.retrievalMode = retrievalMode;
         this.matchedChunkText = matchedChunkText != null ? matchedChunkText : textContent;
         this.parentChunkId = parentChunkId;
+        this.pageStart = pageStart;
+        this.pageEnd = pageEnd;
     }
 }

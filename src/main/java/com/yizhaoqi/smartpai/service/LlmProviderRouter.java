@@ -179,7 +179,8 @@ public class LlmProviderRouter {
         if (graphToolAvailable) {
             sysBuilder.append("- 如果 graph_search_knowledge 返回的是关系补充证据，最终回答仍必须回到工具返回的原文片段表达，并引用对应来源编号，不要只用抽象关系结论替代原文依据。\n");
         }
-        sysBuilder.append("- 只有工具明确返回零片段时，才说明暂无相关材料并提示用户补充线索。\n")
+        sysBuilder.append("- 当检索片段标注 pages=起始页-结束页 时，表示上下文覆盖多页，正文引用可按原文实际页码标注对应范围或锚定页 page，不必强行压缩为单页。\n")
+                .append("- 只有工具明确返回零片段时，才说明暂无相关材料并提示用户补充线索。\n")
                 .append("- 工具失败时根据错误信息决定下一步（重试 / 换 query / 继续推理），不要直接中断。\n")
                 .append("- 如需记录反馈或查看知识库统计，通过 tool_calls 调用对应工具。\n")
                 .append("拿到 tool 结果后继续推理并给出最终回答。\n\n");

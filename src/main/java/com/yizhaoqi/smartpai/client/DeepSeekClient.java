@@ -33,6 +33,7 @@ public class DeepSeekClient {
 
     private static final int DEFAULT_SUMMARY_MAX_SNIPPET_CHARS = 1800;
     private static final int DEFAULT_SUMMARY_MAX_TOTAL_CHARS = 6000;
+    private static final int DEFAULT_SUMMARY_MIN_RETAIN_CHARS = 120;
 
     private final WebClient webClient;
     private final String apiKey;
@@ -302,7 +303,9 @@ public class DeepSeekClient {
         }
         int maxSnippetChars = resolveSummaryMaxSnippetChars();
         int maxTotalChars = resolveSummaryMaxTotalChars();
+        int minRetainChars = resolveSummaryMinRetainChars();
         int usedContextChars = 0;
+        int outputCount = 0;
 
         StringBuilder context = new StringBuilder();
         for (int i = 0; i < searchResults.size(); i++) {
@@ -314,11 +317,21 @@ public class DeepSeekClient {
             if (remainingBudget <= 0) {
                 break;
             }
+            String rawText = resolveSummaryContextText(result);
+            if (rawText.length() > remainingBudget
+                    && outputCount > 0
+                    && minRetainChars > 0
+                    && remainingBudget < minRetainChars) {
+                break;
+            }
             String limitedText = limitText(
-                    resolveSummaryContextText(result),
+                    rawText,
                     Math.min(maxSnippetChars, remainingBudget)
             );
             usedContextChars += limitedText.length();
+            if (!limitedText.isEmpty()) {
+                outputCount++;
+            }
 
             context.append("[").append(i + 1).append("] ");
             if (result.getFileName() != null && !result.getFileName().isBlank()) {
@@ -328,6 +341,9 @@ public class DeepSeekClient {
                     .append("，chunkId=").append(result.getChunkId());
             if (result.getPageNumber() != null) {
                 context.append("，page=").append(result.getPageNumber());
+            }
+            if (hasCrossPageRange(result)) {
+                context.append("，pages=").append(result.getPageStart()).append("-").append(result.getPageEnd());
             }
             context.append("\n")
                     .append(limitedText)
@@ -380,6 +396,21 @@ public class DeepSeekClient {
             return chunkingProperties.getRetrievalContextMaxTotalLength();
         }
         return DEFAULT_SUMMARY_MAX_TOTAL_CHARS;
+    }
+
+    private int resolveSummaryMinRetainChars() {
+        if (chunkingProperties != null) {
+            return Math.max(0, chunkingProperties.getRetrievalContextMinRetainLength());
+        }
+        return DEFAULT_SUMMARY_MIN_RETAIN_CHARS;
+    }
+
+    private boolean hasCrossPageRange(SearchResult result) {
+        return result != null
+                && result.getPageStart() != null
+                && result.getPageEnd() != null
+                && result.getPageStart() > 0
+                && result.getPageStart() < result.getPageEnd();
     }
 
     private String resolveSummaryContextText(SearchResult result) {

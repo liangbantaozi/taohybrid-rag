@@ -788,6 +788,8 @@ public class DocumentController {
             data.put("fileName", detail.fileName());
             data.put("referenceNumber", referenceNumber);
             data.put("pageNumber", detail.pageNumber());
+            data.put("pageStart", detail.pageStart());
+            data.put("pageEnd", detail.pageEnd());
             data.put("anchorText", detail.anchorText());
             data.put("retrievalMode", detail.retrievalMode());
             data.put("retrievalLabel", detail.retrievalLabel());

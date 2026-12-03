@@ -399,6 +399,8 @@ declare namespace Api {
       fileMd5: string;
       fileName: string;
       pageNumber?: number | null;
+      pageStart?: number | null;
+      pageEnd?: number | null;
       anchorText?: string | null;
       retrievalMode?: 'HYBRID' | 'TEXT_ONLY' | null;
       retrievalLabel?: string | null;

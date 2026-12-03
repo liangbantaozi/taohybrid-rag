@@ -114,6 +114,7 @@ class AgentToolRegistryGraphRoutingTest {
         ChunkingProperties properties = new ChunkingProperties();
         properties.setRetrievalContextMaxSnippetLength(60);
         properties.setRetrievalContextMaxTotalLength(90);
+        properties.setRetrievalContextMinRetainLength(20);
         ReflectionTestUtils.setField(registry, "chunkingProperties", properties);
 
         String longText1 = "第一条父块扩展上下文：" + "甲".repeat(100);
@@ -160,6 +161,88 @@ class AgentToolRegistryGraphRoutingTest {
         assertTrue(content.contains("[2] doc2.pdf (fileMd5=md5-b2, chunkId=3"));
         assertFalse(content.contains("[3]"));
         assertFalse(content.contains(text3));
+    }
+
+    @Test
+    void searchKnowledgeFormatsCrossPageRangeAndOmitsSinglePageRange() {
+        SearchResult crossPageHit = new SearchResult(
+                "md5-cp-1", 2, "跨页父块完整内容", 0.9310,
+                "user-1", "org-a", false, "cross.pdf", 3, "第3页锚点", "HYBRID", "第3页子块", 201L, 1, 4
+        );
+        SearchResult singlePageHit = new SearchResult(
+                "md5-sp-2", 4, "单页父块完整内容", 0.8720,
+                "user-1", "org-a", false, "single.pdf", 2, "第2页锚点", "HYBRID", "第2页子块", 202L, 2, 2
+        );
+        SearchResult rangeOnlyHit = new SearchResult(
+                "md5-ro-3", 6, "仅区间非空内容", 0.7650,
+                "user-1", "org-a", false, "range.pdf", null, "锚点", "HYBRID", "子块", 203L, 5, 7
+        );
+
+        when(hybridSearchService.searchWithPermission("跨页格式", "user-1", 5))
+                .thenReturn(List.of(crossPageHit, singlePageHit, rangeOnlyHit));
+
+        AgentToolRegistry.ToolExecutionResult executionResult =
+                registry.executeTool("search_knowledge", Map.of("query", "跨页格式"), "user-1");
+
+        assertTrue(executionResult.success());
+        String content = executionResult.content();
+        assertTrue(content.contains("[1] cross.pdf (fileMd5=md5-cp-1, chunkId=2, page=3, pages=1-4, score=0.9310)\n跨页父块完整内容"));
+        assertTrue(content.contains("[2] single.pdf (fileMd5=md5-sp-2, chunkId=4, page=2, score=0.8720)\n单页父块完整内容"));
+        assertFalse(content.contains("pages=2-2"));
+        assertTrue(content.contains("[3] range.pdf (fileMd5=md5-ro-3, chunkId=6, pages=5-7, score=0.7650)\n仅区间非空内容"));
+    }
+
+    @Test
+    void searchKnowledgeDropsTailTruncatedFragmentWhenRemainingBudgetBelowMinRetainLength() {
+        ChunkingProperties properties = new ChunkingProperties();
+        properties.setRetrievalContextMaxSnippetLength(200);
+        properties.setRetrievalContextMaxTotalLength(250);
+        properties.setRetrievalContextMinRetainLength(120);
+        ReflectionTestUtils.setField(registry, "chunkingProperties", properties);
+
+        SearchResult hit1 = new SearchResult(
+                "md5-m1", 1, "甲".repeat(200), 0.96,
+                "user-1", "org-a", false, "doc1.pdf", 1, "甲", "HYBRID", "甲", 301L, 1, 1
+        );
+        SearchResult hit2Long = new SearchResult(
+                "md5-m2", 2, "乙".repeat(300), 0.88,
+                "user-1", "org-a", false, "doc2.pdf", 2, "乙", "HYBRID", "乙", 302L, 2, 3
+        );
+        when(hybridSearchService.searchWithPermission("最小保留阈值", "user-1", 5))
+                .thenReturn(List.of(hit1, hit2Long));
+
+        AgentToolRegistry.ToolExecutionResult droppedResult =
+                registry.executeTool("search_knowledge", Map.of("query", "最小保留阈值"), "user-1");
+
+        assertTrue(droppedResult.success());
+        assertTrue(droppedResult.content().contains("[1] doc1.pdf"));
+        assertFalse(droppedResult.content().contains("[2]"), "剩余预算 50 < 120 且第 2 条需截断时应直接丢弃");
+
+        // 剩余预算 50 < 120，但第 2 条为天然短块（<= 50），应照常保留
+        SearchResult hit2Short = new SearchResult(
+                "md5-m3", 3, "天然短块内容无需截断", 0.82,
+                "user-1", "org-a", false, "doc3.pdf", 3, "短块", "HYBRID", "天然短块内容无需截断", 303L, 3, 3
+        );
+        when(hybridSearchService.searchWithPermission("天然短块", "user-1", 5))
+                .thenReturn(List.of(hit1, hit2Short));
+
+        AgentToolRegistry.ToolExecutionResult retainedShortResult =
+                registry.executeTool("search_knowledge", Map.of("query", "天然短块"), "user-1");
+
+        assertTrue(retainedShortResult.success());
+        assertTrue(retainedShortResult.content().contains("[2] doc3.pdf"));
+        assertTrue(retainedShortResult.content().contains("天然短块内容无需截断"));
+
+        // 总预算 < 120 时首条仍应保留
+        properties.setRetrievalContextMaxTotalLength(60);
+        when(hybridSearchService.searchWithPermission("首条保底", "user-1", 5))
+                .thenReturn(List.of(hit2Long));
+
+        AgentToolRegistry.ToolExecutionResult firstHitResult =
+                registry.executeTool("search_knowledge", Map.of("query", "首条保底"), "user-1");
+
+        assertTrue(firstHitResult.success());
+        assertTrue(firstHitResult.content().contains("[1] doc2.pdf (fileMd5=md5-m2, chunkId=2, page=2, pages=2-3, score=0.8800)"));
     }
 
     private boolean hasGraphTool(List<AgentToolRegistry.AgentTool> tools) {

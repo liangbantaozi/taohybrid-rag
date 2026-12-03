@@ -15,6 +15,8 @@ const loadError = ref('');
 const fileName = ref('');
 const fileMd5 = ref('');
 const pageNumber = ref<number | undefined>(undefined);
+const pageStart = ref<number | undefined>(undefined);
+const pageEnd = ref<number | undefined>(undefined);
 const anchorText = ref('');
 const retrievalMode = ref<Api.Chat.ReferenceEvidence['retrievalMode']>(null);
 const retrievalLabel = ref('');
@@ -38,6 +40,8 @@ function syncFallbackFromQuery() {
   fileName.value = String(route.query.fileName || '');
   fileMd5.value = String(route.query.fileMd5 || '');
   pageNumber.value = readOptionalNumber(route.query.pageNumber);
+  pageStart.value = readOptionalNumber(route.query.pageStart);
+  pageEnd.value = readOptionalNumber(route.query.pageEnd);
   anchorText.value = String(route.query.anchorText || '');
   retrievalQuery.value = String(route.query.retrievalQuery || '');
   sessionId.value = String(route.query.sessionId || '');
@@ -55,6 +59,8 @@ function syncFromStorage() {
       fileName?: string;
       fileMd5?: string;
       pageNumber?: number | null;
+      pageStart?: number | null;
+      pageEnd?: number | null;
       anchorText?: string | null;
       sessionId?: string | null;
       referenceNumber?: number | null;
@@ -63,6 +69,8 @@ function syncFromStorage() {
     fileName.value = payload.fileName || fileName.value;
     fileMd5.value = payload.fileMd5 || fileMd5.value;
     pageNumber.value = payload.pageNumber || pageNumber.value;
+    pageStart.value = payload.pageStart || pageStart.value;
+    pageEnd.value = payload.pageEnd || pageEnd.value;
     anchorText.value = payload.anchorText || anchorText.value;
     retrievalMode.value = payload.retrievalMode ?? retrievalMode.value;
     retrievalLabel.value = payload.retrievalLabel || retrievalLabel.value;
@@ -83,6 +91,8 @@ function syncFromDetail(data: Api.Document.ReferenceDetailResponse) {
   fileName.value = data.fileName || fileName.value;
   fileMd5.value = data.fileMd5 || fileMd5.value;
   pageNumber.value = data.pageNumber || pageNumber.value;
+  pageStart.value = data.pageStart || pageStart.value;
+  pageEnd.value = data.pageEnd || pageEnd.value;
   anchorText.value = data.anchorText || anchorText.value;
   retrievalMode.value = data.retrievalMode ?? null;
   retrievalLabel.value = data.retrievalLabel || '';
@@ -122,6 +132,8 @@ async function loadReferenceDetail(isCurrent: () => boolean) {
   evidenceVerified.value = false;
   loading.value = true;
   loadError.value = '';
+  pageStart.value = undefined;
+  pageEnd.value = undefined;
   retrievalMode.value = null;
   retrievalLabel.value = '';
   evidenceSnippet.value = '';
@@ -195,6 +207,8 @@ watch(
         :file-name="fileName"
         :file-md5="fileMd5 || undefined"
         :page-number="evidenceVerified ? pageNumber : undefined"
+        :page-start="evidenceVerified ? pageStart : undefined"
+        :page-end="evidenceVerified ? pageEnd : undefined"
         :anchor-text="evidenceVerified ? anchorText : ''"
         :retrieval-mode="evidenceVerified ? retrievalMode : null"
         :retrieval-label="evidenceVerified ? retrievalLabel : ''"
