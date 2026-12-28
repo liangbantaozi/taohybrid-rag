@@ -22,6 +22,12 @@ public class StructuredDocumentChunker {
     private static final Pattern FENCE_OPEN_PATTERN = Pattern.compile("^\\s{0,3}(`{3,}|~{3,})(.*)$");
     private static final Pattern LIST_ITEM_PATTERN = Pattern.compile("^\\s*(?:[-*+]|\\d+[.)])[ \\t]+\\S.*$");
     private static final Pattern TABLE_DELIMITER_CELL_PATTERN = Pattern.compile("^:?-+:?$");
+    private static final Pattern PDF_CHAPTER_HEADING_PATTERN =
+            Pattern.compile("^第[一二三四五六七八九十百零〇\\d]{1,6}[章节篇部](?:[\\s、.．:：\\-]+\\S.{0,48})?$");
+    private static final Pattern PDF_NUMBERED_HEADING_PATTERN =
+            Pattern.compile("^(\\d{1,2}(?:\\.\\d{1,3}){1,3})[\\s、.．]+([^\\d\\s].{0,48})$");
+    private static final Pattern PDF_CN_ENUM_HEADING_PATTERN =
+            Pattern.compile("^[一二三四五六七八九十]{1,3}、\\s*\\S.{1,45}$");
 
     private final DocumentChunker documentChunker;
 
@@ -134,6 +140,7 @@ public class StructuredDocumentChunker {
         int effectiveParentLimit = effectiveParentLimit(maxParentSize);
         List<StructuredParent> parents = new ArrayList<>();
         List<PdfPage> bufferedPages = new ArrayList<>();
+        List<HeadingEntry> pdfHeadingStack = new ArrayList<>();
         int bufferedLength = 0;
 
         for (PdfPage page : pages) {
@@ -142,10 +149,13 @@ public class StructuredDocumentChunker {
             }
 
             String text = page.text().strip();
+            updatePdfHeadingStackFromText(text, pdfHeadingStack);
             if (text.length() > effectiveParentLimit) {
-                flushPdfBuffer(bufferedPages, parents);
+                flushPdfBuffer(bufferedPages, parents, pdfHeadingStack);
                 bufferedLength = 0;
 
+                String pageSectionTitle = currentSectionTitle(pdfHeadingStack);
+                String pageSectionPath = currentSectionPath(pdfHeadingStack);
                 DocumentChunker.ParentGrouping grouping = documentChunker.parentGrouping(effectiveParentLimit, segment -> {
                     List<String> chunkTexts = documentChunker.chunk(segment);
                     if (chunkTexts.isEmpty()) {
@@ -153,9 +163,9 @@ public class StructuredDocumentChunker {
                     }
                     List<StructuredChild> children = new ArrayList<>(chunkTexts.size());
                     for (String chunkText : chunkTexts) {
-                        children.add(new StructuredChild(chunkText, page.pageNumber(), null, null));
+                        children.add(new StructuredChild(chunkText, page.pageNumber(), pageSectionTitle, pageSectionPath));
                     }
-                    parents.add(new StructuredParent(segment, page.pageNumber(), null, null, children));
+                    parents.add(new StructuredParent(segment, page.pageNumber(), pageSectionTitle, pageSectionPath, children));
                 });
                 grouping.append(text);
                 grouping.finish();
@@ -164,7 +174,7 @@ public class StructuredDocumentChunker {
 
             int addedLength = bufferedPages.isEmpty() ? text.length() : 2 + text.length();
             if (!bufferedPages.isEmpty() && bufferedLength + addedLength > effectiveParentLimit) {
-                flushPdfBuffer(bufferedPages, parents);
+                flushPdfBuffer(bufferedPages, parents, pdfHeadingStack);
                 bufferedLength = 0;
                 addedLength = text.length();
             }
@@ -173,7 +183,7 @@ public class StructuredDocumentChunker {
             bufferedLength += addedLength;
         }
 
-        flushPdfBuffer(bufferedPages, parents);
+        flushPdfBuffer(bufferedPages, parents, pdfHeadingStack);
         return parents;
     }
 
@@ -400,7 +410,9 @@ public class StructuredDocumentChunker {
         return blocks;
     }
 
-    private void flushPdfBuffer(List<PdfPage> bufferedPages, List<StructuredParent> parents) {
+    private void flushPdfBuffer(List<PdfPage> bufferedPages,
+                                List<StructuredParent> parents,
+                                List<HeadingEntry> pdfHeadingStack) {
         if (bufferedPages.isEmpty()) {
             return;
         }
@@ -408,6 +420,8 @@ public class StructuredDocumentChunker {
         StringBuilder parentText = new StringBuilder();
         List<StructuredChild> children = new ArrayList<>();
         Integer firstPageNumber = bufferedPages.get(0).pageNumber();
+        String sectionTitle = currentSectionTitle(pdfHeadingStack);
+        String sectionPath = currentSectionPath(pdfHeadingStack);
 
         for (PdfPage page : bufferedPages) {
             if (!parentText.isEmpty()) {
@@ -417,14 +431,38 @@ public class StructuredDocumentChunker {
 
             List<String> pageChunks = documentChunker.chunk(page.text());
             for (String chunkText : pageChunks) {
-                children.add(new StructuredChild(chunkText, page.pageNumber(), null, null));
+                children.add(new StructuredChild(chunkText, page.pageNumber(), sectionTitle, sectionPath));
             }
         }
 
         if (!children.isEmpty()) {
-            parents.add(new StructuredParent(parentText.toString(), firstPageNumber, null, null, children));
+            parents.add(new StructuredParent(parentText.toString(), firstPageNumber, sectionTitle, sectionPath, children));
         }
         bufferedPages.clear();
+    }
+
+    private void updatePdfHeadingStackFromText(String pageText, List<HeadingEntry> headingStack) {
+        if (pageText == null || pageText.isBlank()) {
+            return;
+        }
+        String[] lines = pageText.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine == null ? "" : rawLine.trim();
+            if (line.isEmpty() || line.length() > 60 || line.endsWith("。") || line.endsWith("；") || line.endsWith(";")) {
+                continue;
+            }
+            if (PDF_CHAPTER_HEADING_PATTERN.matcher(line).matches()) {
+                pushHeading(headingStack, 1, line);
+            } else if (PDF_CN_ENUM_HEADING_PATTERN.matcher(line).matches()) {
+                pushHeading(headingStack, 2, line);
+            } else {
+                Matcher numbered = PDF_NUMBERED_HEADING_PATTERN.matcher(line);
+                if (numbered.matches()) {
+                    int dots = (int) numbered.group(1).chars().filter(ch -> ch == '.').count();
+                    pushHeading(headingStack, clampHeadingLevel(1 + dots), line);
+                }
+            }
+        }
     }
 
     private void flushParentBuilder(ParentBuilder builder, List<StructuredParent> parents, int chunkSize) {

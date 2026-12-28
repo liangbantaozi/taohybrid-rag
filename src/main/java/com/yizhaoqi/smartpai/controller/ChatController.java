@@ -5,6 +5,7 @@ import com.yizhaoqi.smartpai.service.AgentToolRegistry;
 import com.yizhaoqi.smartpai.service.ChatGenerationStateService;
 import com.yizhaoqi.smartpai.utils.JwtUtils;
 import com.yizhaoqi.smartpai.utils.LogUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -25,13 +26,23 @@ public class ChatController {
     private final JwtUtils jwtUtils;
     private final ChatGenerationStateService chatGenerationStateService;
     private final AgentToolRegistry agentToolRegistry;
+    private final ChatWebSocketHandler chatWebSocketHandler;
 
     public ChatController(JwtUtils jwtUtils,
                           ChatGenerationStateService chatGenerationStateService,
                           AgentToolRegistry agentToolRegistry) {
+        this(jwtUtils, chatGenerationStateService, agentToolRegistry, null);
+    }
+
+    @Autowired
+    public ChatController(JwtUtils jwtUtils,
+                          ChatGenerationStateService chatGenerationStateService,
+                          AgentToolRegistry agentToolRegistry,
+                          @Autowired(required = false) ChatWebSocketHandler chatWebSocketHandler) {
         this.jwtUtils = jwtUtils;
         this.chatGenerationStateService = chatGenerationStateService;
         this.agentToolRegistry = agentToolRegistry;
+        this.chatWebSocketHandler = chatWebSocketHandler;
     }
     
     /**
@@ -48,7 +59,10 @@ public class ChatController {
                 return ResponseEntity.status(401).body(responseBody(401, "Invalid token", null));
             }
 
-            String cmdToken = ChatWebSocketHandler.getInternalCmdToken();
+            String userId = jwtUtils.extractUserIdFromToken(jwtToken);
+            String cmdToken = chatWebSocketHandler != null
+                    ? chatWebSocketHandler.issueStopCmdToken(userId)
+                    : ChatWebSocketHandler.getInternalCmdToken();
             
             // 检查token是否有效
             if (cmdToken == null || cmdToken.trim().isEmpty()) {

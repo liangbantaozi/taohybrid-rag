@@ -2,6 +2,8 @@ package com.yizhaoqi.smartpai.handler;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -11,6 +13,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.service.ChatHandler;
 import com.yizhaoqi.smartpai.service.ChatSessionRegistry;
 import com.yizhaoqi.smartpai.utils.JwtUtils;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Base64;
 import java.util.Map;
 
 @Component
@@ -24,13 +32,24 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final JwtUtils jwtUtils;
     
-    // 内部指令令牌 - 可以从配置文件读取
+    // 兼容无密钥单测的回退令牌；生产与多节点环境优先使用基于 jwt.secret-key 的无状态 HMAC 令牌
     private static final String INTERNAL_CMD_TOKEN = "WSS_STOP_CMD_" + System.currentTimeMillis() % 1000000;
+    private static final String STATELESS_CMD_PREFIX = "WSS_STOP_V2_";
+    private final String stopSigningSecret;
 
     public ChatWebSocketHandler(ChatHandler chatHandler, JwtUtils jwtUtils, ChatSessionRegistry chatSessionRegistry) {
+        this(chatHandler, jwtUtils, chatSessionRegistry, "");
+    }
+
+    @Autowired
+    public ChatWebSocketHandler(ChatHandler chatHandler,
+                                JwtUtils jwtUtils,
+                                ChatSessionRegistry chatSessionRegistry,
+                                @Value("${jwt.secret-key:}") String stopSigningSecret) {
         this.chatHandler = chatHandler;
         this.jwtUtils = jwtUtils;
         this.chatSessionRegistry = chatSessionRegistry;
+        this.stopSigningSecret = stopSigningSecret == null ? "" : stopSigningSecret.trim();
     }
 
     @Override
@@ -96,8 +115,8 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
                     String internalToken = (String) jsonMessage.get("_internal_cmd_token");
                     String generationId = (String) jsonMessage.get("generationId");
                     
-                    // 只有包含正确内部令牌的停止指令才处理
-                    if ("stop".equals(messageType) && INTERNAL_CMD_TOKEN.equals(internalToken)) {
+                    // 支持跨节点无状态 HMAC 停止令牌，并向下兼容单机静态令牌
+                    if ("stop".equals(messageType) && isValidStopCommandToken(userId, internalToken)) {
                         // 处理停止指令
                         logger.info("收到有效的停止按钮指令，用户ID: {}，会话ID: {}", userId, session.getId());
                         chatHandler.stopResponse(userId, generationId);
@@ -185,7 +204,38 @@ public class ChatWebSocketHandler extends TextWebSocketHandler {
     }
     
     /**
-     * 获取内部指令令牌 - 供前端调用
+     * 签发绑定用户身份的无状态跨节点停止令牌，解决多实例负载均衡下静态随机令牌不一致问题。
+     */
+    public String issueStopCmdToken(String userId) {
+        if (stopSigningSecret.isEmpty() || userId == null || userId.isBlank()) {
+            return INTERNAL_CMD_TOKEN;
+        }
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(stopSigningSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] signature = mac.doFinal(("ws-stop:" + userId.trim()).getBytes(StandardCharsets.UTF_8));
+            return STATELESS_CMD_PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(signature);
+        } catch (Exception e) {
+            logger.warn("生成无状态停止令牌失败，回退至进程级令牌: {}", e.getMessage());
+            return INTERNAL_CMD_TOKEN;
+        }
+    }
+
+    public boolean isValidStopCommandToken(String userId, String candidateToken) {
+        if (candidateToken == null || candidateToken.isBlank()) {
+            return false;
+        }
+        String expectedStateless = issueStopCmdToken(userId);
+        if (MessageDigest.isEqual(
+                expectedStateless.getBytes(StandardCharsets.UTF_8),
+                candidateToken.getBytes(StandardCharsets.UTF_8))) {
+            return true;
+        }
+        return INTERNAL_CMD_TOKEN.equals(candidateToken);
+    }
+
+    /**
+     * 获取内部指令令牌 - 保留兼容方法
      */
     public static String getInternalCmdToken() {
         return INTERNAL_CMD_TOKEN;

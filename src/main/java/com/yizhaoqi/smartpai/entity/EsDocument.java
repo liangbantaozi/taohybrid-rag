@@ -16,10 +16,14 @@ public class EsDocument {
     private Integer chunkId;       // 文本分块序号
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private Long parentChunkId;    // 父块的 vectorId
-    private String textContent;    // 文本内容
+    private String textContent;    // 纯净原始切片文本（用于前端展示、上下文合并与锚点定位）
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String contextualText; // ConTra 可读上下文前缀增强文本（用于向量化、BM25检索与Reranker精排）
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private String sectionPath;    // 章节层级路径
     private Integer pageNumber;    // PDF 页码
     private String anchorText;     // 页内定位锚点
-    private float[] vector;        // 向量数据（768维）
+    private float[] vector;        // 向量数据
     private String modelVersion;   // 向量生成模型版本
     private String userId;         // 上传用户ID
     private String orgTag;         // 组织标签
@@ -38,18 +42,28 @@ public class EsDocument {
                      Integer pageNumber, String anchorText,
                      float[] vector, String modelVersion, 
                      String userId, String orgTag, boolean isPublic) {
-        this(id, fileMd5, chunkId, content, pageNumber, anchorText, vector, modelVersion, userId, orgTag, isPublic, null);
+        this(id, fileMd5, chunkId, content, pageNumber, anchorText, vector, modelVersion, userId, orgTag, isPublic, null, null, null);
     }
 
     public EsDocument(String id, String fileMd5, int chunkId, String content,
                      Integer pageNumber, String anchorText,
                      float[] vector, String modelVersion,
                      String userId, String orgTag, boolean isPublic, Long parentChunkId) {
+        this(id, fileMd5, chunkId, content, pageNumber, anchorText, vector, modelVersion, userId, orgTag, isPublic, parentChunkId, null, null);
+    }
+
+    public EsDocument(String id, String fileMd5, int chunkId, String content,
+                     Integer pageNumber, String anchorText,
+                     float[] vector, String modelVersion,
+                     String userId, String orgTag, boolean isPublic, Long parentChunkId,
+                     String contextualText, String sectionPath) {
         this.id = id;
         this.fileMd5 = fileMd5;
         this.chunkId = chunkId;
         this.parentChunkId = parentChunkId;
         this.textContent = content;
+        this.contextualText = contextualText;
+        this.sectionPath = sectionPath;
         this.pageNumber = pageNumber;
         this.anchorText = anchorText;
         this.vector = vector;

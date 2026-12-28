@@ -427,10 +427,15 @@ public class UploadController {
             fileUpload.setActualChunkCount(null);
             fileUploadRepository.save(fileUpload);
             
-            LogUtils.logBusiness("MERGE_FILE", userId, "发送文件处理任务到Kafka(事务): topic=%s, fileMd5=%s, fileName=%s", 
-                    kafkaConfig.getFileProcessingTopic(), request.fileMd5(), request.fileName());
+            String targetTopic = kafkaConfig.resolveProcessingTopic(fileUpload.getFileName(), fileUpload.getTotalSize());
+            if (targetTopic == null || targetTopic.isBlank()) {
+                targetTopic = kafkaConfig.getFileProcessingTopic();
+            }
+            final String resolvedTopic = targetTopic;
+            LogUtils.logBusiness("MERGE_FILE", userId, "发送文件处理任务到Kafka(事务快慢分流): topic=%s, fileMd5=%s, fileName=%s", 
+                    resolvedTopic, request.fileMd5(), request.fileName());
             kafkaTemplate.executeInTransaction(kt -> {
-                kt.send(kafkaConfig.getFileProcessingTopic(), task);
+                kt.send(resolvedTopic, task.getFileMd5(), task);
                 return true;
             });
             LogUtils.logBusiness("MERGE_FILE", userId, "文件处理任务已发送: fileMd5=%s, fileName=%s, fileType=%s", request.fileMd5(), request.fileName(), fileType);

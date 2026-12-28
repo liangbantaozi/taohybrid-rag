@@ -23,6 +23,7 @@ import com.yizhaoqi.smartpai.entity.SearchResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.yizhaoqi.smartpai.config.AiProperties;
+import com.yizhaoqi.smartpai.config.WebClientConfig;
 import com.yizhaoqi.smartpai.service.ModelProviderConfigService;
 import com.yizhaoqi.smartpai.service.UsageQuotaService;
 import com.yizhaoqi.smartpai.service.chunk.ChunkingProperties;
@@ -46,6 +47,9 @@ public class DeepSeekClient {
 
     @Autowired(required = false)
     private ChunkingProperties chunkingProperties;
+
+    @Autowired(required = false)
+    private WebClientConfig.AiWebClientPool webClientPool;
     
     public DeepSeekClient(@Value("${deepseek.api.url}") String apiUrl,
                          @Value("${deepseek.api.key}") String apiKey,
@@ -53,14 +57,7 @@ public class DeepSeekClient {
                          AiProperties aiProperties,
                          UsageQuotaService usageQuotaService,
                          ModelProviderConfigService modelProviderConfigService) {
-        WebClient.Builder builder = WebClient.builder().baseUrl(apiUrl);
-        
-        // 只有当 API key 不为空时才添加 Authorization header
-        if (apiKey != null && !apiKey.trim().isEmpty()) {
-            builder.defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + apiKey);
-        }
-        
-        this.webClient = builder.build();
+        this.webClient = WebClientConfig.defaultSharedPool().getClient(apiUrl, apiKey, java.time.Duration.ofSeconds(120));
         this.apiKey = apiKey;
         this.model = model;
         this.aiProperties = aiProperties;
@@ -243,12 +240,10 @@ public class DeepSeekClient {
         try {
             ModelProviderConfigService.ActiveProviderView provider =
                     modelProviderConfigService.getActiveProvider(ModelProviderConfigService.SCOPE_LLM);
-            WebClient.Builder builder = WebClient.builder()
-                    .baseUrl(ModelProviderConfigService.normalizeOpenAiCompatibleBaseUrl(provider.apiBaseUrl()));
-            if (provider.apiKey() != null && !provider.apiKey().isBlank()) {
-                builder.defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + provider.apiKey());
-            }
-            return new SummaryEndpoint(builder.build(), provider.model(), provider.provider());
+            String baseUrl = ModelProviderConfigService.normalizeOpenAiCompatibleBaseUrl(provider.apiBaseUrl());
+            WebClientConfig.AiWebClientPool pool = webClientPool != null ? webClientPool : WebClientConfig.defaultSharedPool();
+            WebClient pooledClient = pool.getClient(baseUrl, provider.apiKey(), java.time.Duration.ofSeconds(120));
+            return new SummaryEndpoint(pooledClient, provider.model(), provider.provider());
         } catch (Exception exception) {
             logger.warn("无法读取活动 LLM Provider，generate_summary 内部摘要回退到 deepseek.* 配置: {}", exception.getMessage());
             return new SummaryEndpoint(webClient, model, "deepseek");

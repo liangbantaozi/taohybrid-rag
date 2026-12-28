@@ -54,12 +54,16 @@ tao-hybrid:
         spring.json.trusted.packages: "*"
         client.dns.lookup: use_all_dns_ips
     topic:
-      # 文件上传完成后进入该主题，消费者会顺序完成“解析 + 向量化”
+      # 文件上传完成后进入该主题（保留兼容在途任务），新任务按大小与格式分流至 fast / slow 双队列
       file-processing: ${SPRING_KAFKA_TOPIC_FILE_PROCESSING:tao-hybrid-rag-file-processing-topic}
+      file-processing-fast: ${SPRING_KAFKA_TOPIC_FILE_PROCESSING_FAST:tao-hybrid-rag-file-processing-fast-topic}
+      file-processing-slow: ${SPRING_KAFKA_TOPIC_FILE_PROCESSING_SLOW:tao-hybrid-rag-file-processing-slow-topic}
       # 消费失败并重试耗尽后进入死信主题
       dlt: ${SPRING_KAFKA_TOPIC_DLT:tao-hybrid-rag-file-processing-dlt}
-      # 启动时自动建 topic 的默认参数，本地单机通常保持 1/1
+      # 启动时自动建 topic 的默认参数
       partitions: ${SPRING_KAFKA_TOPIC_PARTITIONS:1}
+      fast-partitions: ${SPRING_KAFKA_TOPIC_FAST_PARTITIONS:3}
+      slow-partitions: ${SPRING_KAFKA_TOPIC_SLOW_PARTITIONS:2}
       replication-factor: ${SPRING_KAFKA_TOPIC_REPLICATION_FACTOR:1}
   webflux:
     client:
@@ -145,7 +149,11 @@ file:
     retrieval-context-min-retain-length: 120
     retrieval-neighbor-window: 1
     buffer-size: 8192
-    max-memory-threshold: 0.8
+    max-memory-threshold: 0.85
+    max-concurrent-parses: ${FILE_PARSING_MAX_CONCURRENT_PARSES:8}
+    acquire-timeout-seconds: ${FILE_PARSING_ACQUIRE_TIMEOUT_SECONDS:60}
+    slow-lane-threshold-bytes: ${FILE_PARSING_SLOW_LANE_THRESHOLD_BYTES:5242880}
+    pdf-slow-lane-threshold-bytes: ${FILE_PARSING_PDF_SLOW_LANE_THRESHOLD_BYTES:1048576}
     pdf:
       # PDF 解析默认使用 LiteParse，保留页码信息后进入原有切块/向量化链路
       engine: ${FILE_PARSING_PDF_ENGINE:liteparse}
@@ -158,6 +166,7 @@ file:
       dpi: ${FILE_PARSING_LITEPARSE_DPI:150}
       num-workers: ${FILE_PARSING_LITEPARSE_NUM_WORKERS:0}
       timeout-seconds: ${FILE_PARSING_LITEPARSE_TIMEOUT_SECONDS:300}
+      max-concurrent-processes: ${FILE_PARSING_LITEPARSE_MAX_CONCURRENT_PROCESSES:2}
 
 aliyun:
   ocr:
@@ -184,6 +193,16 @@ knowledge:
     user-id: ${KNOWLEDGE_BOOTSTRAP_USER_ID:system-bootstrap}
 
 rag:
+  contextual-prefix:
+    enabled: ${RAG_CONTEXTUAL_PREFIX_ENABLED:true}
+  cache:
+    enabled: ${RAG_CACHE_ENABLED:true}
+    query-vector-ttl-seconds: ${RAG_CACHE_QUERY_VECTOR_TTL_SECONDS:3600}
+    search-result-ttl-seconds: ${RAG_CACHE_SEARCH_RESULT_TTL_SECONDS:300}
+  hybrid:
+    dual-leg-rrf-enabled: ${RAG_HYBRID_DUAL_LEG_RRF_ENABLED:true}
+    candidate-multiplier: ${RAG_HYBRID_CANDIDATE_MULTIPLIER:5}
+    min-candidates: ${RAG_HYBRID_MIN_CANDIDATES:25}
   graph:
     extraction-enabled: ${RAG_GRAPH_EXTRACTION_ENABLED:false}
 
@@ -233,6 +252,15 @@ embedding:
     model: ${EMBEDDING_API_MODEL:text-embedding-v4}
     batch-size: ${EMBEDDING_BATCH_SIZE:10}
     dimension: ${EMBEDDING_DIMENSION:2048}
+
+rerank:
+  enabled: ${RERANK_ENABLED:true}
+  api-style: ${RERANK_API_STYLE:auto}
+  url: ${RERANK_API_URL:https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank}
+  key: ${RERANK_API_KEY:${EMBEDDING_API_KEY:}}
+  model: ${RERANK_API_MODEL:gte-rerank-v2}
+  timeout-millis: ${RERANK_TIMEOUT_MILLIS:1800}
+  candidate-window: ${RERANK_CANDIDATE_WINDOW:25}
 
 ai:
   prompt:

@@ -2,6 +2,7 @@ package com.yizhaoqi.smartpai.service;
 
 import com.yizhaoqi.smartpai.model.DocumentVector;
 import com.yizhaoqi.smartpai.repository.DocumentVectorRepository;
+import com.yizhaoqi.smartpai.service.chunk.ContextualPrefixBuilder;
 import com.yizhaoqi.smartpai.service.chunk.DocumentChunker;
 import com.yizhaoqi.smartpai.service.chunk.StructuredDocumentChunker;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -39,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -113,6 +115,18 @@ public class ParseService {
 
     @Value("${file.parsing.liteparse.timeout-seconds:300}")
     private long liteParseTimeoutSeconds;
+
+    @Value("${file.parsing.max-concurrent-parses:8}")
+    private int maxConcurrentParses = 8;
+
+    @Value("${file.parsing.acquire-timeout-seconds:60}")
+    private long acquireTimeoutSeconds = 60;
+
+    @Value("${file.parsing.liteparse.max-concurrent-processes:2}")
+    private int maxConcurrentLiteParseProcesses = 2;
+
+    private volatile Semaphore parseSemaphore;
+    private volatile Semaphore liteParseProcessSemaphore;
     
     public ParseService(DocumentChunker documentChunker) {
         this(documentChunker, new StructuredDocumentChunker(documentChunker));
@@ -143,21 +157,26 @@ public class ParseService {
         logger.info("开始流式解析文件，fileMd5: {}, fileName: {}, userId: {}, orgTag: {}, isPublic: {}",
                 fileMd5, fileName, userId, orgTag, isPublic);
         
-        checkMemoryThreshold();
+        Semaphore permitPool = resolveParseSemaphore();
+        acquirePermitOrThrow(permitPool, "文档流式解析并发背压保护");
+        try {
+            checkMemorySafetyWithoutFullGc();
+            try (BufferedInputStream bufferedStream = new BufferedInputStream(fileStream, bufferSize)) {
+                if (documentVectorRepository.existsByFileMd5AndUserIdNot(fileMd5, userId)) {
+                    throw new IllegalStateException("无法替换其他用户的文档分块");
+                }
+                documentVectorRepository.deleteByFileMd5AndUserId(fileMd5, userId);
 
-        try (BufferedInputStream bufferedStream = new BufferedInputStream(fileStream, bufferSize)) {
-            if (documentVectorRepository.existsByFileMd5AndUserIdNot(fileMd5, userId)) {
-                throw new IllegalStateException("无法替换其他用户的文档分块");
+                ChunkWriter writer = new ChunkWriter(fileMd5, userId, orgTag, isPublic);
+                readStructuredParents(bufferedStream, fileName, writer::save);
+                logger.info("文件流式解析和入库完成，fileMd5: {}, 父块数: {}, 子块数: {}",
+                        fileMd5, writer.parentCount, writer.childCount);
+            } catch (SAXException e) {
+                logger.error("文档解析失败，fileMd5: {}", fileMd5, e);
+                throw new RuntimeException("文档解析失败", e);
             }
-            documentVectorRepository.deleteByFileMd5AndUserId(fileMd5, userId);
-
-            ChunkWriter writer = new ChunkWriter(fileMd5, userId, orgTag, isPublic);
-            readStructuredParents(bufferedStream, fileName, writer::save);
-            logger.info("文件流式解析和入库完成，fileMd5: {}, 父块数: {}, 子块数: {}",
-                    fileMd5, writer.parentCount, writer.childCount);
-        } catch (SAXException e) {
-            logger.error("文档解析失败，fileMd5: {}", fileMd5, e);
-            throw new RuntimeException("文档解析失败", e);
+        } finally {
+            permitPool.release();
         }
     }
 
@@ -181,15 +200,20 @@ public class ParseService {
 
     public EmbeddingEstimate estimateEmbeddingUsage(InputStream fileStream, String fileName) throws IOException, TikaException {
         logger.info("开始估算文档 Embedding Token, fileName: {}", fileName);
-        checkMemoryThreshold();
-
-        try (BufferedInputStream bufferedStream = new BufferedInputStream(fileStream, bufferSize)) {
-            EmbeddingUsageEstimator estimator = new EmbeddingUsageEstimator();
-            readStructuredParents(bufferedStream, fileName, estimator::add);
-            return new EmbeddingEstimate(estimator.tokens, estimator.childCount);
-        } catch (SAXException e) {
-            logger.error("文档 Embedding Token 估算失败", e);
-            throw new RuntimeException("文档 Embedding Token 估算失败", e);
+        Semaphore permitPool = resolveParseSemaphore();
+        acquirePermitOrThrow(permitPool, "文档Token预估并发背压保护");
+        try {
+            checkMemorySafetyWithoutFullGc();
+            try (BufferedInputStream bufferedStream = new BufferedInputStream(fileStream, bufferSize)) {
+                EmbeddingUsageEstimator estimator = new EmbeddingUsageEstimator();
+                readStructuredParents(bufferedStream, fileName, estimator::add);
+                return new EmbeddingEstimate(estimator.tokens, estimator.childCount);
+            } catch (SAXException e) {
+                logger.error("文档 Embedding Token 估算失败", e);
+                throw new RuntimeException("文档 Embedding Token 估算失败", e);
+            }
+        } finally {
+            permitPool.release();
         }
     }
 
@@ -197,27 +221,60 @@ public class ParseService {
         return estimateEmbeddingUsage(fileStream, null);
     }
 
-    private void checkMemoryThreshold() {
+    /**
+     * 基于信号量背压与无停顿内存水位检查，严禁手动调用 System.gc() 引发在线聊天 Stop-The-World 卡顿。
+     */
+    private void checkMemorySafetyWithoutFullGc() {
+        if (maxMemoryThreshold <= 0 || maxMemoryThreshold >= 1.0) {
+            return;
+        }
         Runtime runtime = Runtime.getRuntime();
         long maxMemory = runtime.maxMemory();
-        long totalMemory = runtime.totalMemory();
-        long freeMemory = runtime.freeMemory();
-        long usedMemory = totalMemory - freeMemory;
-        
+        long usedMemory = runtime.totalMemory() - runtime.freeMemory();
         double memoryUsage = (double) usedMemory / maxMemory;
-        
-        if (memoryUsage > maxMemoryThreshold) {
-            logger.warn("内存使用率过高: {:.2f}%, 触发垃圾回收", memoryUsage * 100);
-            System.gc();
-            
-            // 重新检查
-            usedMemory = runtime.totalMemory() - runtime.freeMemory();
-            memoryUsage = (double) usedMemory / maxMemory;
-            
-            if (memoryUsage > maxMemoryThreshold) {
-                throw new RuntimeException("内存不足，无法处理大文件。当前使用率: " + 
-                    String.format("%.2f%%", memoryUsage * 100));
+        if (memoryUsage > Math.max(maxMemoryThreshold, 0.92)) {
+            logger.warn("JVM 内存水位偏高 ({}%)，交由后台并发信号量限流并触发 Kafka 退避重试",
+                    String.format("%.2f", memoryUsage * 100));
+            throw new RuntimeException("系统内存负载较高，任务稍后自动重试。当前使用率: "
+                    + String.format("%.2f%%", memoryUsage * 100));
+        }
+    }
+
+    private Semaphore resolveParseSemaphore() {
+        Semaphore current = parseSemaphore;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (parseSemaphore == null) {
+                parseSemaphore = new Semaphore(Math.max(1, maxConcurrentParses), true);
             }
+            return parseSemaphore;
+        }
+    }
+
+    private Semaphore resolveLiteParseSemaphore() {
+        Semaphore current = liteParseProcessSemaphore;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (liteParseProcessSemaphore == null) {
+                liteParseProcessSemaphore = new Semaphore(Math.max(1, maxConcurrentLiteParseProcesses), true);
+            }
+            return liteParseProcessSemaphore;
+        }
+    }
+
+    private void acquirePermitOrThrow(Semaphore semaphore, String stageName) {
+        long waitSeconds = Math.max(1L, acquireTimeoutSeconds);
+        try {
+            if (!semaphore.tryAcquire(waitSeconds, TimeUnit.SECONDS)) {
+                throw new RuntimeException(stageName + "等待超时（并发解析队列繁忙，稍后自动重试）");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(stageName + "等待许可被中断", e);
         }
     }
     
@@ -944,6 +1001,16 @@ public class ParseService {
             throw new IOException("不支持的 PDF 解析引擎: " + pdfParsingEngine);
         }
 
+        Semaphore ocrPermitPool = resolveLiteParseSemaphore();
+        acquirePermitOrThrow(ocrPermitPool, "LiteParse PDF/OCR 外部进程并发背压保护");
+        try {
+            return executeLiteParseSubprocess(fileStream);
+        } finally {
+            ocrPermitPool.release();
+        }
+    }
+
+    private List<LiteParsePage> executeLiteParseSubprocess(InputStream fileStream) throws IOException {
         Path inputPath = Files.createTempFile("paismart-liteparse-", ".pdf");
         Path outputPath = Files.createTempFile("paismart-liteparse-", ".json");
         Path stdoutPath = Files.createTempFile("paismart-liteparse-", ".out");

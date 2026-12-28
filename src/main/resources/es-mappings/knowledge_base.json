@@ -22,6 +22,14 @@
         "analyzer": "ik_max_word",
         "search_analyzer": "ik_smart"
       },
+      "contextualText": {
+        "type": "text",
+        "analyzer": "ik_max_word",
+        "search_analyzer": "ik_smart"
+      },
+      "sectionPath": {
+        "type": "keyword"
+      },
       "vector": {
         "type": "dense_vector",
         "dims": 2048,

@@ -98,6 +98,9 @@ public class DocumentService {
     @Autowired
     private GraphDocumentStateService graphDocumentStateService;
 
+    @Autowired(required = false)
+    private RetrievalCacheService retrievalCacheService;
+
     @Autowired
     private KafkaTemplate<String, Object> kafkaTemplate;
 
@@ -178,6 +181,7 @@ public class DocumentService {
             logger.info("成功删除文件上传记录: {}", fileMd5);
 
             cleanupGraphByDeletedFile(fileMd5);
+            bumpRetrievalCacheEpochQuietly();
             
             logger.info("文档删除完成: {}", fileMd5);
         } catch (Exception e) {
@@ -234,6 +238,7 @@ public class DocumentService {
             var result = vectorizationService.vectorizeWithUsage(fileMd5, fileUpload.getUserId(),
                     fileUpload.getOrgTag(), fileUpload.isPublic(), requesterId);
             markVectorizationCompleted(fileUpload, result);
+            bumpRetrievalCacheEpochQuietly();
             return result;
         } catch (RuntimeException failure) {
             try {
@@ -287,8 +292,13 @@ public class DocumentService {
                 requesterId
         );
 
+        String targetTopic = kafkaConfig.resolveProcessingTopic(fileUpload.getFileName(), fileUpload.getTotalSize());
+        if (targetTopic == null || targetTopic.isBlank()) {
+            targetTopic = kafkaConfig.getFileProcessingTopic();
+        }
+        final String resolvedTopic = targetTopic;
         kafkaTemplate.executeInTransaction(kt -> {
-            kt.send(kafkaConfig.getFileProcessingTopic(), task);
+            kt.send(resolvedTopic, task.getFileMd5(), task);
             return true;
         });
 
@@ -301,6 +311,12 @@ public class DocumentService {
         FileUpload fileUpload = fileUploadRepository.findFirstByFileMd5OrderByCreatedAtDesc(fileMd5)
                 .orElseThrow(() -> new RuntimeException("文件不存在"));
         markVectorizationProcessing(fileUpload, resetActualUsage);
+    }
+
+    private void bumpRetrievalCacheEpochQuietly() {
+        if (retrievalCacheService != null) {
+            retrievalCacheService.bumpKnowledgeEpoch();
+        }
     }
 
     @Transactional

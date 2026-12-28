@@ -2,8 +2,11 @@ package com.yizhaoqi.smartpai.service;
 
 import com.yizhaoqi.smartpai.client.EmbeddingClient;
 import com.yizhaoqi.smartpai.model.DocumentVector;
+import com.yizhaoqi.smartpai.model.FileUpload;
 import com.yizhaoqi.smartpai.entity.EsDocument;
 import com.yizhaoqi.smartpai.repository.DocumentVectorRepository;
+import com.yizhaoqi.smartpai.repository.FileUploadRepository;
+import com.yizhaoqi.smartpai.service.chunk.ContextualPrefixBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -35,8 +38,17 @@ public class VectorizationService {
     @Autowired
     private GraphDocumentStateService graphDocumentStateService;
 
+    @Autowired(required = false)
+    private FileUploadRepository fileUploadRepository;
+
+    @Autowired(required = false)
+    private ContextualPrefixBuilder contextualPrefixBuilder;
+
     @Value("${rag.graph.extraction-enabled:false}")
     private boolean graphExtractionEnabled;
+
+    @Value("${rag.contextual-prefix.enabled:true}")
+    private boolean contextualPrefixEnabled = true;
 
     /**
      * 执行向量化操作
@@ -72,20 +84,33 @@ public class VectorizationService {
                 return new VectorizationUsageResult(0, 0, embeddingClient.currentModelVersion());
             }
 
-            // 提取文本内容
-            List<String> texts = chunks.stream()
-                    .map(DocumentVector::getTextContent)
+            String sourceFileName = resolveFileNameQuietly(fileMd5);
+            ContextualPrefixBuilder prefixBuilder = contextualPrefixBuilder != null
+                    ? contextualPrefixBuilder
+                    : new ContextualPrefixBuilder();
+
+            // ConTra 范式：为每个子块（含第 2..N 子块与 PDF 跨页子块）构建可读上下文前缀用于向量化、BM25 与 Reranker，
+            // 同时保持 EsDocument.textContent 与 anchorText 为纯净原文，不破坏前端引用高亮与邻近块重叠去重。
+            List<String> contextualTexts = chunks.stream()
+                    .map(chunk -> contextualPrefixEnabled
+                            ? prefixBuilder.buildContextualText(
+                                    sourceFileName,
+                                    chunk.getSectionPath(),
+                                    chunk.getSectionTitle(),
+                                    chunk.getPageNumber(),
+                                    chunk.getTextContent())
+                            : chunk.getTextContent())
                     .toList();
 
-            // 调用外部模型生成向量
+            // 调用外部模型基于带可读上下文前缀的增强文本生成向量
             EmbeddingClient.EmbeddingUsageResult embeddingResult = embeddingClient.embedWithUsage(
-                    texts,
+                    contextualTexts,
                     requesterId,
                     EmbeddingClient.UsageType.UPLOAD
             );
             List<float[]> vectors = embeddingResult.vectors();
 
-            // 构建 Elasticsearch 文档并存储
+            // 构建 Elasticsearch 文档并存储（解耦纯净展示原文 textContent 与检索重排增强文本 contextualText）
             List<EsDocument> esDocuments = IntStream.range(0, chunks.size())
                     .mapToObj(i -> new EsDocument(
                             UUID.randomUUID().toString(),
@@ -99,7 +124,9 @@ public class VectorizationService {
                             userId,
                             orgTag,
                             isPublic,
-                            chunks.get(i).getParentChunkId()
+                            chunks.get(i).getParentChunkId(),
+                            contextualTexts.get(i),
+                            chunks.get(i).getSectionPath()
                     ))
                     .toList();
 
@@ -163,6 +190,20 @@ public class VectorizationService {
             );
         }
     }
+    private String resolveFileNameQuietly(String fileMd5) {
+        if (fileUploadRepository == null || fileMd5 == null || fileMd5.isBlank()) {
+            return null;
+        }
+        try {
+            return fileUploadRepository.findFirstByFileMd5OrderByCreatedAtDesc(fileMd5)
+                    .map(FileUpload::getFileName)
+                    .orElse(null);
+        } catch (Exception e) {
+            logger.debug("查询文件名用于上下文前缀失败，降级仅使用章节与页码前缀: fileMd5={}", fileMd5);
+            return null;
+        }
+    }
+
     public record VectorizationUsageResult(int actualEmbeddingTokens, int actualChunkCount, String modelVersion) {
     }
 }

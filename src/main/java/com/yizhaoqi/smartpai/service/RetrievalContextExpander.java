@@ -4,6 +4,7 @@ import com.yizhaoqi.smartpai.entity.SearchResult;
 import com.yizhaoqi.smartpai.model.DocumentVector;
 import com.yizhaoqi.smartpai.repository.DocumentVectorRepository;
 import com.yizhaoqi.smartpai.service.chunk.ChunkingProperties;
+import com.yizhaoqi.smartpai.service.chunk.ContextualPrefixBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -512,10 +513,10 @@ public class RetrievalContextExpander {
     }
 
     private String resolveOriginalChildText(SearchResult hit) {
-        if (hit.getMatchedChunkText() != null) {
-            return hit.getMatchedChunkText();
-        }
-        return hit.getTextContent() != null ? hit.getTextContent() : "";
+        String raw = hit.getMatchedChunkText() != null
+                ? hit.getMatchedChunkText()
+                : (hit.getTextContent() != null ? hit.getTextContent() : "");
+        return ContextualPrefixBuilder.stripPrefix(raw);
     }
 
     private String trimToNull(String text) {

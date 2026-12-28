@@ -2,11 +2,13 @@ package com.yizhaoqi.smartpai.client;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.yizhaoqi.smartpai.config.WebClientConfig;
 import com.yizhaoqi.smartpai.service.ModelProviderConfigService;
 import com.yizhaoqi.smartpai.service.RateLimitService;
 import com.yizhaoqi.smartpai.service.UsageQuotaService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -39,15 +41,26 @@ public class EmbeddingClient {
     private final RateLimitService rateLimitService;
     private final UsageQuotaService usageQuotaService;
     private final ModelProviderConfigService modelProviderConfigService;
+    private final WebClientConfig.AiWebClientPool webClientPool;
 
     public EmbeddingClient(ObjectMapper objectMapper,
                            RateLimitService rateLimitService,
                            UsageQuotaService usageQuotaService,
                            ModelProviderConfigService modelProviderConfigService) {
+        this(objectMapper, rateLimitService, usageQuotaService, modelProviderConfigService, null);
+    }
+
+    @Autowired
+    public EmbeddingClient(ObjectMapper objectMapper,
+                           RateLimitService rateLimitService,
+                           UsageQuotaService usageQuotaService,
+                           ModelProviderConfigService modelProviderConfigService,
+                           @Autowired(required = false) WebClientConfig.AiWebClientPool webClientPool) {
         this.objectMapper = objectMapper;
         this.rateLimitService = rateLimitService;
         this.usageQuotaService = usageQuotaService;
         this.modelProviderConfigService = modelProviderConfigService;
+        this.webClientPool = webClientPool != null ? webClientPool : WebClientConfig.defaultSharedPool();
     }
 
     @PostConstruct
@@ -146,15 +159,8 @@ public class EmbeddingClient {
     }
 
     private WebClient buildClient(ModelProviderConfigService.ActiveProviderView provider) {
-        WebClient.Builder builder = WebClient.builder()
-                .baseUrl(ModelProviderConfigService.normalizeOpenAiCompatibleBaseUrl(provider.apiBaseUrl()))
-                .defaultHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
-                // WebClient 的默认缓冲区大小限制（256KB）, 这里调高到 16MB
-                .codecs(configurer -> configurer.defaultCodecs().maxInMemorySize(16 * 1024 * 1024));
-        if (provider.apiKey() != null && !provider.apiKey().isBlank()) {
-            builder.defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + provider.apiKey());
-        }
-        return builder.build();
+        String baseUrl = ModelProviderConfigService.normalizeOpenAiCompatibleBaseUrl(provider.apiBaseUrl());
+        return webClientPool.getClient(baseUrl, provider.apiKey(), Duration.ofSeconds(35));
     }
 
     private EmbeddingApiResponse parseEmbeddingResponse(String response, List<String> inputTexts) throws Exception {

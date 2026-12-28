@@ -128,7 +128,10 @@ public class RetrievalEvaluationService {
         double recallAt3Sum = 0;
         double recallAt5Sum = 0;
         double recallAtKSum = 0;
+        double ndcgAt5Sum = 0;
+        double ndcgAtKSum = 0;
         double reciprocalRankSum = 0;
+        List<Long> searchLatencies = new ArrayList<>();
         long searchKnowledgeMsSum = 0L;
         long graphSearchMsSum = 0L;
         long intentClassifyMsSum = 0L;
@@ -158,6 +161,8 @@ public class RetrievalEvaluationService {
             double recallAt3 = recallAtLimit(results, expectedMd5s, 3);
             double recallAt5 = recallAtLimit(results, expectedMd5s, 5);
             double recallAtK = recallAtLimit(results, expectedMd5s, topK);
+            double ndcgAt5 = ndcgAtLimit(results, expectedMd5s, 5);
+            double ndcgAtK = ndcgAtLimit(results, expectedMd5s, topK);
             double reciprocalRank = rank > 0 ? 1d / rank : 0d;
             int relevantCount = retrievedRelevantMd5s.size();
             boolean strictHit = retrievedRelevantMd5s.containsAll(expectedMd5s);
@@ -168,7 +173,10 @@ public class RetrievalEvaluationService {
             recallAt3Sum += recallAt3;
             recallAt5Sum += recallAt5;
             recallAtKSum += recallAtK;
+            ndcgAt5Sum += ndcgAt5;
+            ndcgAtKSum += ndcgAtK;
             reciprocalRankSum += reciprocalRank;
+            searchLatencies.add(runResult.searchKnowledgeMs());
             boolean crossDocument = isCrossDocumentQuestion(question, expectedMd5s);
             if (crossDocument) {
                 crossDocumentQuestions++;
@@ -228,6 +236,8 @@ public class RetrievalEvaluationService {
                     anyHitAt5,
                     recallAt3,
                     recallAt5,
+                    ndcgAt5,
+                    ndcgAtK,
                     runResult.searchKnowledgeMs(),
                     runResult.graphSearchMs(),
                     runResult.totalAnswerMs(),
@@ -265,6 +275,9 @@ public class RetrievalEvaluationService {
                 questionCount == 0 ? 0 : (double) hitAt5 / questionCount,
                 questionCount == 0 ? 0 : recallAt3Sum / questionCount,
                 questionCount == 0 ? 0 : recallAt5Sum / questionCount,
+                questionCount == 0 ? 0 : ndcgAt5Sum / questionCount,
+                questionCount == 0 ? 0 : ndcgAtKSum / questionCount,
+                computeP95Latency(searchLatencies),
                 crossDocumentQuestions == 0 ? null : (double) crossDocumentStrictHits / crossDocumentQuestions,
                 graphExpectedQuestions == 0 ? null : (double) graphCorrectDecisions / graphExpectedQuestions,
                 simpleGraphQuestionCount == 0 ? null : (double) simpleGraphFalsePositiveCount / simpleGraphQuestionCount,
@@ -287,7 +300,10 @@ public class RetrievalEvaluationService {
         return switch (strategy) {
             case "VECTOR" -> runHybridOnly(() -> searchService.searchVectorDistinctFilesWithPermission(question.question(), userId, topK));
             case "BM25" -> runHybridOnly(() -> searchService.searchBm25DistinctFilesWithPermission(question.question(), userId, topK));
+            case "LEGACY_HYBRID" -> runHybridOnly(() -> searchService.searchLegacyHybridDistinctFilesWithPermission(question.question(), userId, topK));
             case "HYBRID_RRF" -> runHybridOnly(() -> searchService.searchRrfDistinctFilesWithPermission(question.question(), userId, topK));
+            case "DYNAMIC_RRF" -> runHybridOnly(() -> searchService.searchDynamicRrfDistinctFilesWithPermission(question.question(), userId, topK));
+            case "DYNAMIC_RRF_RERANK" -> runHybridOnly(() -> searchService.searchDynamicRrfRerankDistinctFilesWithPermission(question.question(), userId, topK));
             case "GRAPH_ONLY" -> runGraphOnly(question, userId, topK);
             case "HYBRID_PLUS_GRAPH_TOOL" -> runHybridPlusGraphTool(question, userId, topK);
             case "HYBRID_PLUS_GRAPH_ROUTED" -> runHybridPlusGraphRouted(question, userId, topK);
@@ -485,6 +501,38 @@ public class RetrievalEvaluationService {
         return (double) retrievedRelevantMd5s.size() / expectedMd5s.size();
     }
 
+    static double ndcgAtLimit(List<SearchResult> results, Set<String> expectedMd5s, int limit) {
+        if (expectedMd5s == null || expectedMd5s.isEmpty() || limit <= 0) {
+            return 0d;
+        }
+        List<SearchResult> bounded = results == null ? List.of() : results.stream().limit(limit).toList();
+        Set<String> seenRelevant = new HashSet<>();
+        double dcg = 0d;
+        for (int i = 0; i < bounded.size(); i++) {
+            SearchResult item = bounded.get(i);
+            if (item != null && item.getFileMd5() != null
+                    && expectedMd5s.contains(item.getFileMd5())
+                    && seenRelevant.add(item.getFileMd5())) {
+                dcg += 1.0d / (Math.log(i + 2) / Math.log(2));
+            }
+        }
+        int idealHits = Math.min(expectedMd5s.size(), limit);
+        double idcg = 0d;
+        for (int i = 0; i < idealHits; i++) {
+            idcg += 1.0d / (Math.log(i + 2) / Math.log(2));
+        }
+        return idcg <= 0d ? 0d : dcg / idcg;
+    }
+
+    private static double computeP95Latency(List<Long> latencies) {
+        if (latencies == null || latencies.isEmpty()) {
+            return 0d;
+        }
+        List<Long> sorted = latencies.stream().sorted().toList();
+        int idx = Math.min(sorted.size() - 1, Math.max(0, (int) Math.ceil(sorted.size() * 0.95d) - 1));
+        return sorted.get(idx);
+    }
+
     private boolean graphResultHits(List<SearchResult> graphResults, Set<String> expectedMd5s) {
         if (graphResults == null || expectedMd5s == null || expectedMd5s.isEmpty()) {
             return false;
@@ -546,8 +594,11 @@ public class RetrievalEvaluationService {
     private boolean usesEmbedding(String strategy) {
         return "VECTOR".equals(strategy)
                 || "HYBRID".equals(strategy)
+                || "LEGACY_HYBRID".equals(strategy)
                 || "HYBRID_ONLY".equals(strategy)
                 || "HYBRID_RRF".equals(strategy)
+                || "DYNAMIC_RRF".equals(strategy)
+                || "DYNAMIC_RRF_RERANK".equals(strategy)
                 || "HYBRID_PLUS_GRAPH_TOOL".equals(strategy)
                 || "HYBRID_PLUS_GRAPH_ROUTED".equals(strategy);
     }
@@ -592,6 +643,8 @@ public class RetrievalEvaluationService {
                                  boolean hitAt5,
                                  double recallAt3,
                                  double recallAt5,
+                                 double ndcgAt5,
+                                 double ndcgAtK,
                                  long searchKnowledgeMs,
                                  long graphSearchMs,
                                  long totalAnswerMs,
@@ -621,6 +674,9 @@ public class RetrievalEvaluationService {
                                  double hitAt5,
                                  double recallAt3,
                                  double recallAt5,
+                                 double ndcgAt5,
+                                 double ndcgAtK,
+                                 double p95SearchKnowledgeMs,
                                  Double crossDocumentStrictHitRate,
                                  Double graphCallAccuracy,
                                  Double simpleGraphFalsePositiveRate,

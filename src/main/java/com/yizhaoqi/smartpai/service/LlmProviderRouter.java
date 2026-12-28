@@ -4,8 +4,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.yizhaoqi.smartpai.config.AiProperties;
+import com.yizhaoqi.smartpai.config.WebClientConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
@@ -34,17 +36,29 @@ public class LlmProviderRouter {
     private final UsageQuotaService usageQuotaService;
     private final ModelProviderConfigService modelProviderConfigService;
     private final ObjectMapper objectMapper;
+    private final WebClientConfig.AiWebClientPool webClientPool;
 
     public LlmProviderRouter(AiProperties aiProperties,
                              RateLimitService rateLimitService,
                              UsageQuotaService usageQuotaService,
                              ModelProviderConfigService modelProviderConfigService,
                              ObjectMapper objectMapper) {
+        this(aiProperties, rateLimitService, usageQuotaService, modelProviderConfigService, objectMapper, null);
+    }
+
+    @Autowired
+    public LlmProviderRouter(AiProperties aiProperties,
+                             RateLimitService rateLimitService,
+                             UsageQuotaService usageQuotaService,
+                             ModelProviderConfigService modelProviderConfigService,
+                             ObjectMapper objectMapper,
+                             @Autowired(required = false) WebClientConfig.AiWebClientPool webClientPool) {
         this.aiProperties = aiProperties;
         this.rateLimitService = rateLimitService;
         this.usageQuotaService = usageQuotaService;
         this.modelProviderConfigService = modelProviderConfigService;
         this.objectMapper = objectMapper;
+        this.webClientPool = webClientPool != null ? webClientPool : WebClientConfig.defaultSharedPool();
     }
 
     public StreamHandle streamResponse(String requesterId,
@@ -300,12 +314,8 @@ public class LlmProviderRouter {
     }
 
     private WebClient buildClient(ModelProviderConfigService.ActiveProviderView provider) {
-        WebClient.Builder builder = WebClient.builder()
-                .baseUrl(ModelProviderConfigService.normalizeOpenAiCompatibleBaseUrl(provider.apiBaseUrl()));
-        if (provider.apiKey() != null && !provider.apiKey().isBlank()) {
-            builder.defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + provider.apiKey());
-        }
-        return builder.build();
+        String baseUrl = ModelProviderConfigService.normalizeOpenAiCompatibleBaseUrl(provider.apiBaseUrl());
+        return webClientPool.getClient(baseUrl, provider.apiKey(), Duration.ofSeconds(120));
     }
 
     private void logProviderError(String message, Throwable error) {
@@ -841,7 +851,7 @@ public class LlmProviderRouter {
         private final Disposable subscription;
         private final Runnable onCancel;
 
-        private StreamHandle(Disposable subscription, Runnable onCancel) {
+        public StreamHandle(Disposable subscription, Runnable onCancel) {
             this.subscription = subscription;
             this.onCancel = onCancel;
         }

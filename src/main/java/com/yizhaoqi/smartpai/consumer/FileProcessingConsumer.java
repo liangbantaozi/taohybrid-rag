@@ -28,6 +28,26 @@ public class FileProcessingConsumer {
         this.documentService = documentService;
     }
 
+    @KafkaListener(
+            topics = "#{kafkaConfig.getFastFileProcessingTopic()}",
+            groupId = "#{kafkaConfig.getFileProcessingGroupId() + '-fast'}",
+            containerFactory = "fastKafkaListenerContainerFactory"
+    )
+    public void processFastTask(FileProcessingTask task) {
+        log.info("[FastLane] 收到轻量文件并发处理任务: fileMd5={}, fileName={}", task.getFileMd5(), task.getFileName());
+        processTask(task);
+    }
+
+    @KafkaListener(
+            topics = "#{kafkaConfig.getSlowFileProcessingTopic()}",
+            groupId = "#{kafkaConfig.getFileProcessingGroupId() + '-slow'}",
+            containerFactory = "slowKafkaListenerContainerFactory"
+    )
+    public void processSlowTask(FileProcessingTask task) {
+        log.info("[SlowLane] 收到重度文档/OCR处理任务: fileMd5={}, fileName={}", task.getFileMd5(), task.getFileName());
+        processTask(task);
+    }
+
     @KafkaListener(topics = "#{kafkaConfig.getFileProcessingTopic()}", groupId = "#{kafkaConfig.getFileProcessingGroupId()}")
     public void processTask(FileProcessingTask task) {
         log.info("收到文件处理任务: fileMd5={}, taskType={}", task.getFileMd5(), task.getTaskType());

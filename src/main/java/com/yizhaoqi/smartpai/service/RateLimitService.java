@@ -3,12 +3,36 @@ package com.yizhaoqi.smartpai.service;
 import com.yizhaoqi.smartpai.config.RateLimitProperties;
 import com.yizhaoqi.smartpai.exception.RateLimitExceededException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
-import java.util.concurrent.TimeUnit;
+import java.util.Collections;
+import java.util.List;
 
 @Service
 public class RateLimitService {
+
+    /**
+     * Redis Lua 原子固定窗口限流脚本：
+     * 在单次原子调用内完成 INCR + 首次/异常无过期自愈 EXPIRE + TTL 读取，避免进程中断导致的永久锁死。
+     */
+    @SuppressWarnings("rawtypes")
+    private static final DefaultRedisScript<List> ATOMIC_WINDOW_LIMIT_SCRIPT;
+
+    static {
+        ATOMIC_WINDOW_LIMIT_SCRIPT = new DefaultRedisScript<>();
+        ATOMIC_WINDOW_LIMIT_SCRIPT.setScriptText(
+                "local current = redis.call('INCR', KEYS[1])\n"
+                        + "local ttl = redis.call('TTL', KEYS[1])\n"
+                        + "local window = tonumber(ARGV[1])\n"
+                        + "if current == 1 or ttl < 0 then\n"
+                        + "    redis.call('EXPIRE', KEYS[1], window)\n"
+                        + "    ttl = window\n"
+                        + "end\n"
+                        + "return {current, ttl}"
+        );
+        ATOMIC_WINDOW_LIMIT_SCRIPT.setResultType(List.class);
+    }
 
     private final StringRedisTemplate stringRedisTemplate;
     private final RateLimitProperties properties;
@@ -96,18 +120,22 @@ public class RateLimitService {
     }
 
     private void checkSingleWindow(String key, long max, long windowSeconds, String message) {
-        Long current = stringRedisTemplate.opsForValue().increment(key);
-        if (current == null) {
+        long safeWindow = Math.max(1L, windowSeconds);
+        List<?> result = stringRedisTemplate.execute(
+                ATOMIC_WINDOW_LIMIT_SCRIPT,
+                Collections.singletonList(key),
+                String.valueOf(safeWindow)
+        );
+        if (result == null || result.isEmpty() || !(result.get(0) instanceof Number currentNumber)) {
             return;
         }
 
-        if (current == 1) {
-            stringRedisTemplate.expire(key, windowSeconds, TimeUnit.SECONDS);
-        }
-
+        long current = currentNumber.longValue();
         if (current > max) {
-            Long ttl = stringRedisTemplate.getExpire(key, TimeUnit.SECONDS);
-            long retryAfterSeconds = ttl == null || ttl < 0 ? windowSeconds : ttl;
+            long ttl = (result.size() > 1 && result.get(1) instanceof Number ttlNumber)
+                    ? ttlNumber.longValue()
+                    : safeWindow;
+            long retryAfterSeconds = ttl <= 0 ? safeWindow : ttl;
             throw new RateLimitExceededException(message, retryAfterSeconds);
         }
     }

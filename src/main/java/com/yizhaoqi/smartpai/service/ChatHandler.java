@@ -29,10 +29,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentHashMap.KeySetView;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -47,6 +51,13 @@ import java.util.regex.Pattern;
 public class ChatHandler {
 
     private static final Logger logger = LoggerFactory.getLogger(ChatHandler.class);
+    public static final String STOP_PUBSUB_CHANNEL = "tao:chat:stop";
+    private static final ScheduledExecutorService FALLBACK_TIMEOUT_SCHEDULER =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "chat-timeout-fallback");
+                thread.setDaemon(true);
+                return thread;
+            });
     private static final int DEFAULT_MAX_CONTEXT_SNIPPET_LEN = 1800;
     private static final int DEFAULT_MAX_CONTEXT_TOTAL_LEN = 6000;
     private static final int DEFAULT_MIN_CONTEXT_RETAIN_LEN = 120;
@@ -67,6 +78,8 @@ public class ChatHandler {
     private final AgentToolRegistry agentToolRegistry;
     private final GraphQueryIntentService graphQueryIntentService;
     private final ThreadPoolTaskExecutor chatMonitorExecutor;
+    private final ThreadPoolTaskExecutor ragIoExecutor;
+    private final ScheduledExecutorService timeoutScheduler;
     private final ObjectMapper objectMapper;
 
     @Autowired(required = false)
@@ -78,6 +91,8 @@ public class ChatHandler {
     private final Map<String, CompletableFuture<String>> responseFutures = new ConcurrentHashMap<>();
     // 用于持有正在进行中的 LLM 流，支持主动取消上游请求
     private final Map<String, LlmProviderRouter.StreamHandle> activeStreams = new ConcurrentHashMap<>();
+    // 非阻塞超时定时器句柄
+    private final Map<String, ScheduledFuture<?>> activeTimeouts = new ConcurrentHashMap<>();
     // 停止标志 - 简单方案
     private final Map<String, Boolean> stopFlags = new ConcurrentHashMap<>();
     // 用于标记已经取消的生成任务，防止后续又被落成 completed
@@ -87,7 +102,7 @@ public class ChatHandler {
     // 记录本轮 ReAct 工具调用判定和成本，用于 Graph 调用质量评测。
     private final Map<String, ToolDecisionAudit> generationToolAudits = new ConcurrentHashMap<>();
 
-    public ChatHandler(RedisTemplate<String, String> redisTemplate,//构造函数注入列表
+    public ChatHandler(RedisTemplate<String, String> redisTemplate,
                       HybridSearchService searchService,
                       LlmProviderRouter llmProviderRouter,
                       RateLimitService rateLimitService,
@@ -98,6 +113,25 @@ public class ChatHandler {
                       GraphQueryIntentService graphQueryIntentService,
                       ObjectMapper objectMapper,
                       @Qualifier("chatMonitorExecutor") ThreadPoolTaskExecutor chatMonitorExecutor) {
+        this(redisTemplate, searchService, llmProviderRouter, rateLimitService, conversationService,
+                chatGenerationStateService, chatSessionRegistry, agentToolRegistry, graphQueryIntentService,
+                objectMapper, chatMonitorExecutor, null, null);
+    }
+
+    @Autowired
+    public ChatHandler(RedisTemplate<String, String> redisTemplate,
+                      HybridSearchService searchService,
+                      LlmProviderRouter llmProviderRouter,
+                      RateLimitService rateLimitService,
+                      ConversationService conversationService,
+                      ChatGenerationStateService chatGenerationStateService,
+                      ChatSessionRegistry chatSessionRegistry,
+                      AgentToolRegistry agentToolRegistry,
+                      GraphQueryIntentService graphQueryIntentService,
+                      ObjectMapper objectMapper,
+                      @Qualifier("chatMonitorExecutor") ThreadPoolTaskExecutor chatMonitorExecutor,
+                      @Autowired(required = false) @Qualifier("ragIoExecutor") ThreadPoolTaskExecutor ragIoExecutor,
+                      @Autowired(required = false) @Qualifier("chatTimeoutScheduler") ScheduledExecutorService timeoutScheduler) {
         this.redisTemplate = redisTemplate;
         this.searchService = searchService;
         this.llmProviderRouter = llmProviderRouter;
@@ -109,6 +143,8 @@ public class ChatHandler {
         this.graphQueryIntentService = graphQueryIntentService;
         this.objectMapper = objectMapper;
         this.chatMonitorExecutor = chatMonitorExecutor;
+        this.ragIoExecutor = ragIoExecutor != null ? ragIoExecutor : chatMonitorExecutor;
+        this.timeoutScheduler = timeoutScheduler != null ? timeoutScheduler : FALLBACK_TIMEOUT_SCHEDULER;
     }
 
     public void processMessage(String userId, String userMessage, WebSocketSession session) {
@@ -130,6 +166,7 @@ public class ChatHandler {
             generationId = generation.generationId();
             final String finalConversationId = conversationId;
             final String finalGenerationId = generationId;
+            chatSessionRegistry.bindGenerationSession(finalGenerationId, session);
             logger.info("会话ID: {}, 用户ID: {}", conversationId, userId);
             sendGenerationStart(userId, finalGenerationId, finalConversationId);
 
@@ -138,15 +175,20 @@ public class ChatHandler {
             // 创建一个CompletableFuture来跟踪响应完成状态
             CompletableFuture<String> responseFuture = new CompletableFuture<>();
             responseFutures.put(finalGenerationId, responseFuture);
+            scheduleNonBlockingTimeout(userId, finalConversationId, finalGenerationId, responseFuture);
 
-            // 2. 获取对话历史
-            List<Map<String, String>> history = getConversationHistory(conversationId);
-            logger.debug("获取到 {} 条历史对话", history.size());
-
-            // 3. 异步执行 ReAct 决策循环：模型按需返回 tool_calls，避免在 WebSocket 处理线程上阻塞 90s+ 的工具流
+            // 2. 异步非阻塞启动 ReAct 决策状态机：
+            // 仅在读取历史/意图路由与同步工具执行时使用隔离线程池，等待上游 LLM 流式吐字期间 0 业务线程阻塞。
             try {
-                chatMonitorExecutor.execute(() ->
-                        runReActLoopSafely(userId, userMessage, finalConversationId, finalGenerationId, history, responseFuture, graphSearchEnabled));
+                chatMonitorExecutor.execute(() -> {
+                    try {
+                        List<Map<String, String>> history = getConversationHistory(finalConversationId);
+                        logger.debug("获取到 {} 条历史对话", history.size());
+                        startAsyncReActLoop(userId, userMessage, finalConversationId, finalGenerationId, history, responseFuture, graphSearchEnabled);
+                    } catch (Exception ex) {
+                        failGenerationSafely(userId, finalConversationId, finalGenerationId, ex);
+                    }
+                });
             } catch (RejectedExecutionException ex) {
                 logger.warn("聊天处理线程池已满，generationId: {}", finalGenerationId);
                 RuntimeException busyException = new RuntimeException("系统繁忙，请稍后重试");
@@ -168,31 +210,16 @@ public class ChatHandler {
         }
     }
 
-    private void runReActLoopSafely(String userId,
-                                    String userMessage,
-                                    String conversationId,
-                                    String generationId,
-                                    List<Map<String, String>> history,
-                                    CompletableFuture<String> responseFuture,
-                                    boolean graphSearchEnabled) {
-        try {
-            runReActLoop(userId, userMessage, conversationId, generationId, history, responseFuture, graphSearchEnabled);
-        } catch (Exception e) {
-            logger.error("ReAct 循环执行失败: generationId={}", generationId, e);
-            chatGenerationStateService.markFailed(generationId, e.getMessage());
-            handleError(userId, generationId, e);
-            sendCompletionNotification(userId, generationId, conversationId, true, false);
-            cleanupGenerationState(generationId, e);
+    private void startAsyncReActLoop(String userId,
+                                     String userMessage,
+                                     String conversationId,
+                                     String generationId,
+                                     List<Map<String, String>> history,
+                                     CompletableFuture<String> responseFuture,
+                                     boolean graphSearchEnabled) {
+        if (finishCancelledGeneration(generationId, responseFuture, responseBuilders.get(generationId))) {
+            return;
         }
-    }
-
-    private void runReActLoop(String userId,
-                              String userMessage,
-                              String conversationId,
-                              String generationId,
-                              List<Map<String, String>> history,
-                              CompletableFuture<String> responseFuture,
-                              boolean graphSearchEnabled) {
         GraphQueryIntent graphIntent = classifyGraphIntentSafely(userMessage, userId, graphSearchEnabled);
         List<Map<String, Object>> messages = llmProviderRouter.buildReActMessages(
                 userMessage,
@@ -204,75 +231,281 @@ public class ChatHandler {
         );
         List<AgentToolRegistry.AgentTool> availableTools = agentToolRegistry.getTools(graphSearchEnabled, graphIntent);
         generationToolAudits.put(generationId, new ToolDecisionAudit(graphSearchEnabled, graphIntent));
-        int executedToolCalls = 0;
-        int totalPromptTokens = 0;
-        int totalCompletionTokens = 0;
 
-        for (int round = 1; round <= MAX_REACT_ROUNDS; round++) {
-            if (finishCancelledGeneration(generationId, responseFuture, responseBuilders.get(generationId))) {
-                return;
-            }
+        ReActSessionContext ctx = new ReActSessionContext(
+                userId,
+                userMessage,
+                conversationId,
+                generationId,
+                responseFuture,
+                graphSearchEnabled,
+                graphIntent,
+                messages,
+                availableTools
+        );
+        executeReActRoundNonBlocking(ctx, 1);
+    }
 
-            LlmProviderRouter.ReActTurn turn = streamReActTurnBlocking(
-                    userId, conversationId, generationId, messages, availableTools);
-            if (turn == null) {
-                // 上游 stream 被取消（如用户点 stop），保证内存映射被回收
-                cleanupGenerationState(generationId, null);
-                return;
-            }
-            totalPromptTokens += turn.promptTokens();
-            totalCompletionTokens += turn.completionTokens();
-
-            if (turn.toolCalls().isEmpty()) {
-                finalizeResponse(userId, userMessage, conversationId, generationId, responseFuture,
-                        responseBuilders.get(generationId),
-                        new LlmProviderRouter.StreamCompletion(turn.finishReason(), totalPromptTokens, totalCompletionTokens, turn.content().length()));
-                return;
-            }
-
-            messages.add(turn.assistantMessage());
-            for (LlmProviderRouter.ToolCallDecision toolCall : turn.toolCalls()) {
-                ExecutedToolResult executedToolResult;
-                if (executedToolCalls >= MAX_REACT_TOOL_CALLS) {
-                    executedToolResult = new ExecutedToolResult(
-                            "工具调用预算已用尽，本次工具未执行。请基于已有 tool 结果给出最终回答。",
-                            false
-                    );
-                    sendToolCallStatus(userId, generationId, conversationId, toolCall, "failed");
-                } else {
-                    executedToolResult = executeToolForReAct(userId, userMessage, generationId, conversationId, toolCall, graphSearchEnabled, graphIntent);
-                    executedToolCalls++;
-                }
-                messages.add(toolMessage(toolCall.id(), executedToolResult.content()));
-                if (executedToolResult.streamedToUser()) {
-                    finalizeResponse(userId, userMessage, conversationId, generationId, responseFuture,
-                            responseBuilders.get(generationId),
-                            new LlmProviderRouter.StreamCompletion(
-                                    "tool_streamed",
-                                    totalPromptTokens,
-                                    totalCompletionTokens,
-                                    responseBuilders.get(generationId) != null ? responseBuilders.get(generationId).length() : 0
-                            ));
-                    return;
-                }
-            }
-        }
-
-        messages.add(Map.of(
-                "role", "user",
-                "content", "ReAct 轮次预算已用尽，请不要再调用工具，直接基于已有 tool 结果给出最终回答。"
-        ));
-        LlmProviderRouter.ReActTurn finalTurn = streamReActTurnBlocking(
-                userId, conversationId, generationId, messages, List.of());
-        if (finalTurn == null) {
-            cleanupGenerationState(generationId, null);
+    private void executeReActRoundNonBlocking(ReActSessionContext ctx, int round) {
+        if (finishCancelledGeneration(ctx.generationId, ctx.responseFuture, responseBuilders.get(ctx.generationId))) {
             return;
         }
-        totalPromptTokens += finalTurn.promptTokens();
-        totalCompletionTokens += finalTurn.completionTokens();
-        finalizeResponse(userId, userMessage, conversationId, generationId, responseFuture,
-                responseBuilders.get(generationId),
-                new LlmProviderRouter.StreamCompletion(finalTurn.finishReason(), totalPromptTokens, totalCompletionTokens, finalTurn.content().length()));
+
+        if (round > MAX_REACT_ROUNDS) {
+            ctx.messages.add(Map.of(
+                    "role", "user",
+                    "content", "ReAct 轮次预算已用尽，请不要再调用工具，直接基于已有 tool 结果给出最终回答。"
+            ));
+            subscribeReActTurnNonBlocking(ctx, List.of(), finalTurn -> dispatchRagIo(ctx, () -> {
+                ctx.addUsage(finalTurn.promptTokens(), finalTurn.completionTokens());
+                finalizeResponse(
+                        ctx.userId,
+                        ctx.userMessage,
+                        ctx.conversationId,
+                        ctx.generationId,
+                        ctx.responseFuture,
+                        responseBuilders.get(ctx.generationId),
+                        new LlmProviderRouter.StreamCompletion(
+                                finalTurn.finishReason(),
+                                ctx.totalPromptTokens(),
+                                ctx.totalCompletionTokens(),
+                                finalTurn.content().length()
+                        )
+                );
+            }));
+            return;
+        }
+
+        subscribeReActTurnNonBlocking(ctx, ctx.availableTools, turn -> {
+            ctx.addUsage(turn.promptTokens(), turn.completionTokens());
+            if (finishCancelledGeneration(ctx.generationId, ctx.responseFuture, responseBuilders.get(ctx.generationId))) {
+                return;
+            }
+            if (turn.toolCalls().isEmpty()) {
+                dispatchRagIo(ctx, () -> finalizeResponse(
+                        ctx.userId,
+                        ctx.userMessage,
+                        ctx.conversationId,
+                        ctx.generationId,
+                        ctx.responseFuture,
+                        responseBuilders.get(ctx.generationId),
+                        new LlmProviderRouter.StreamCompletion(
+                                turn.finishReason(),
+                                ctx.totalPromptTokens(),
+                                ctx.totalCompletionTokens(),
+                                turn.content().length()
+                        )
+                ));
+                return;
+            }
+
+            dispatchRagIo(ctx, () -> executeToolCallsAndContinue(ctx, round, turn));
+        });
+    }
+
+    private void executeToolCallsAndContinue(ReActSessionContext ctx,
+                                             int round,
+                                             LlmProviderRouter.ReActTurn turn) {
+        if (finishCancelledGeneration(ctx.generationId, ctx.responseFuture, responseBuilders.get(ctx.generationId))) {
+            return;
+        }
+        ctx.messages.add(turn.assistantMessage());
+        for (LlmProviderRouter.ToolCallDecision toolCall : turn.toolCalls()) {
+            if (finishCancelledGeneration(ctx.generationId, ctx.responseFuture, responseBuilders.get(ctx.generationId))) {
+                return;
+            }
+            ExecutedToolResult executedToolResult;
+            if (ctx.executedToolCalls.get() >= MAX_REACT_TOOL_CALLS) {
+                executedToolResult = new ExecutedToolResult(
+                        "工具调用预算已用尽，本次工具未执行。请基于已有 tool 结果给出最终回答。",
+                        false
+                );
+                sendToolCallStatus(ctx.userId, ctx.generationId, ctx.conversationId, toolCall, "failed");
+            } else {
+                executedToolResult = executeToolForReAct(
+                        ctx.userId,
+                        ctx.userMessage,
+                        ctx.generationId,
+                        ctx.conversationId,
+                        toolCall,
+                        ctx.graphSearchEnabled,
+                        ctx.graphIntent
+                );
+                ctx.executedToolCalls.incrementAndGet();
+            }
+            ctx.messages.add(toolMessage(toolCall.id(), executedToolResult.content()));
+            if (executedToolResult.streamedToUser()) {
+                finalizeResponse(
+                        ctx.userId,
+                        ctx.userMessage,
+                        ctx.conversationId,
+                        ctx.generationId,
+                        ctx.responseFuture,
+                        responseBuilders.get(ctx.generationId),
+                        new LlmProviderRouter.StreamCompletion(
+                                "tool_streamed",
+                                ctx.totalPromptTokens(),
+                                ctx.totalCompletionTokens(),
+                                responseBuilders.get(ctx.generationId) != null ? responseBuilders.get(ctx.generationId).length() : 0
+                        )
+                );
+                return;
+            }
+        }
+        executeReActRoundNonBlocking(ctx, round + 1);
+    }
+
+    private void subscribeReActTurnNonBlocking(ReActSessionContext ctx,
+                                               List<AgentToolRegistry.AgentTool> tools,
+                                               Consumer<LlmProviderRouter.ReActTurn> onTurnComplete) {
+        if (finishCancelledGeneration(ctx.generationId, ctx.responseFuture, responseBuilders.get(ctx.generationId))) {
+            return;
+        }
+        AtomicBoolean turnTerminated = new AtomicBoolean(false);
+        try {
+            LlmProviderRouter.StreamHandle streamHandle = llmProviderRouter.streamReActTurn(
+                    ctx.userId,
+                    ctx.messages,
+                    tools,
+                    REACT_MAX_COMPLETION_TOKENS,
+                    chunk -> appendStreamChunk(ctx.userId, ctx.generationId, ctx.conversationId, chunk),
+                    error -> {
+                        if (turnTerminated.compareAndSet(false, true)) {
+                            activeStreams.remove(ctx.generationId);
+                            dispatchRagIo(ctx, () -> failGenerationSafely(ctx.userId, ctx.conversationId, ctx.generationId, error));
+                        }
+                    },
+                    turn -> {
+                        if (turnTerminated.compareAndSet(false, true)) {
+                            activeStreams.remove(ctx.generationId);
+                            try {
+                                onTurnComplete.accept(turn);
+                            } catch (Exception ex) {
+                                dispatchRagIo(ctx, () -> failGenerationSafely(ctx.userId, ctx.conversationId, ctx.generationId, ex));
+                            }
+                        }
+                    }
+            );
+            if (streamHandle != null && !turnTerminated.get()) {
+                activeStreams.put(ctx.generationId, streamHandle);
+                if (isGenerationCancelled(ctx.generationId)) {
+                    activeStreams.remove(ctx.generationId, streamHandle);
+                    streamHandle.cancel();
+                    finishCancelledGeneration(ctx.generationId, ctx.responseFuture, responseBuilders.get(ctx.generationId));
+                }
+            }
+        } catch (Exception ex) {
+            if (turnTerminated.compareAndSet(false, true)) {
+                activeStreams.remove(ctx.generationId);
+                dispatchRagIo(ctx, () -> failGenerationSafely(ctx.userId, ctx.conversationId, ctx.generationId, ex));
+            }
+        }
+    }
+
+    private void dispatchRagIo(ReActSessionContext ctx, Runnable task) {
+        try {
+            ragIoExecutor.execute(() -> {
+                try {
+                    task.run();
+                } catch (Exception ex) {
+                    failGenerationSafely(ctx.userId, ctx.conversationId, ctx.generationId, ex);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            failGenerationSafely(ctx.userId, ctx.conversationId, ctx.generationId,
+                    new RuntimeException("系统繁忙，请稍后重试", rejected));
+        }
+    }
+
+    private void scheduleNonBlockingTimeout(String userId,
+                                            String conversationId,
+                                            String generationId,
+                                            CompletableFuture<String> responseFuture) {
+        ScheduledFuture<?> timeoutHandle = timeoutScheduler.schedule(() -> {
+            if (responseFuture.isDone() || isGenerationCancelled(generationId)) {
+                return;
+            }
+            LlmProviderRouter.StreamHandle handle = activeStreams.remove(generationId);
+            if (handle != null) {
+                handle.cancel();
+            }
+            RuntimeException timeoutEx = new RuntimeException("模型响应超时，请稍后重试");
+            failGenerationSafely(userId, conversationId, generationId, timeoutEx);
+        }, GENERATION_COMPLETION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        activeTimeouts.put(generationId, timeoutHandle);
+    }
+
+    private void failGenerationSafely(String userId,
+                                      String conversationId,
+                                      String generationId,
+                                      Throwable error) {
+        if (isGenerationCancelled(generationId)) {
+            CompletableFuture<String> future = responseFutures.get(generationId);
+            if (future != null) {
+                finishCancelledGeneration(generationId, future, responseBuilders.get(generationId));
+            } else {
+                cleanupGenerationState(generationId, null);
+            }
+            return;
+        }
+        CompletableFuture<String> future = responseFutures.get(generationId);
+        if (future != null && future.isDone()) {
+            return;
+        }
+        logger.error("ReAct 异步执行失败: generationId={}", generationId, error);
+        String msg = error != null && error.getMessage() != null ? error.getMessage() : "AI服务暂时不可用";
+        chatGenerationStateService.markFailed(generationId, msg);
+        handleError(userId, generationId, error != null ? error : new RuntimeException(msg));
+        sendCompletionNotification(userId, generationId, conversationId, true, false);
+        cleanupGenerationState(generationId, error);
+    }
+
+    private static final class ReActSessionContext {
+        private final String userId;
+        private final String userMessage;
+        private final String conversationId;
+        private final String generationId;
+        private final CompletableFuture<String> responseFuture;
+        private final boolean graphSearchEnabled;
+        private final GraphQueryIntent graphIntent;
+        private final List<Map<String, Object>> messages;
+        private final List<AgentToolRegistry.AgentTool> availableTools;
+        private final AtomicInteger executedToolCalls = new AtomicInteger(0);
+        private final AtomicInteger promptTokens = new AtomicInteger(0);
+        private final AtomicInteger completionTokens = new AtomicInteger(0);
+
+        private ReActSessionContext(String userId,
+                                    String userMessage,
+                                    String conversationId,
+                                    String generationId,
+                                    CompletableFuture<String> responseFuture,
+                                    boolean graphSearchEnabled,
+                                    GraphQueryIntent graphIntent,
+                                    List<Map<String, Object>> messages,
+                                    List<AgentToolRegistry.AgentTool> availableTools) {
+            this.userId = userId;
+            this.userMessage = userMessage;
+            this.conversationId = conversationId;
+            this.generationId = generationId;
+            this.responseFuture = responseFuture;
+            this.graphSearchEnabled = graphSearchEnabled;
+            this.graphIntent = graphIntent;
+            this.messages = messages;
+            this.availableTools = availableTools;
+        }
+
+        private void addUsage(int prompt, int completion) {
+            this.promptTokens.addAndGet(Math.max(0, prompt));
+            this.completionTokens.addAndGet(Math.max(0, completion));
+        }
+
+        private int totalPromptTokens() {
+            return promptTokens.get();
+        }
+
+        private int totalCompletionTokens() {
+            return completionTokens.get();
+        }
     }
 
     private GraphQueryIntent classifyGraphIntentSafely(String userMessage, String userId, boolean graphSearchEnabled) {
@@ -975,6 +1208,11 @@ public class ChatHandler {
     }
 
     private void cleanupGenerationState(String generationId, Throwable throwable) {
+        ScheduledFuture<?> timeoutHandle = activeTimeouts.remove(generationId);
+        if (timeoutHandle != null) {
+            timeoutHandle.cancel(false);
+        }
+        chatSessionRegistry.unbindGenerationSession(generationId);
         responseBuilders.remove(generationId);
         generationReferenceMappings.remove(generationId);
         generationToolAudits.remove(generationId);
@@ -1394,7 +1632,7 @@ public class ChatHandler {
     }
 
     /**
-     * 停止响应
+     * 停止响应（同时通过 Redis Pub/Sub 广播跨节点停止信号，兼容多实例负载均衡部署）
      */
     public void stopResponse(String userId, String generationId) {
         String resolvedGenerationId = generationId;
@@ -1411,12 +1649,47 @@ public class ChatHandler {
         final String targetGenerationId = resolvedGenerationId;
 
         logger.info("收到停止请求，用户ID: {}，generationId: {}", userId, targetGenerationId);
+        stopLocalGeneration(userId, targetGenerationId, true);
+        publishStopSignalQuietly(userId, targetGenerationId);
+    }
 
-        // 设置停止标志
+    /**
+     * 处理来自 Redis Pub/Sub 的其他节点停止广播信号。
+     */
+    public void handleRemoteStopSignal(String rawPayload) {
+        if (rawPayload == null || rawPayload.isBlank()) {
+            return;
+        }
+        String normalized = rawPayload.trim();
+        if (normalized.startsWith("\"") && normalized.endsWith("\"") && normalized.length() > 2) {
+            normalized = normalized.substring(1, normalized.length() - 1);
+        }
+        int sep = normalized.indexOf(':');
+        if (sep <= 0 || sep >= normalized.length() - 1) {
+            return;
+        }
+        String userId = normalized.substring(0, sep);
+        String generationId = normalized.substring(sep + 1);
+        if (cancelledGenerations.contains(generationId)) {
+            return;
+        }
+        if (activeStreams.containsKey(generationId) || responseFutures.containsKey(generationId)) {
+            logger.info("收到跨节点停止广播并终止本地上游流: userId={}, generationId={}", userId, generationId);
+            stopLocalGeneration(userId, generationId, false);
+        }
+    }
+
+    private void stopLocalGeneration(String userId, String targetGenerationId, boolean updateSharedState) {
         cancelledGenerations.add(targetGenerationId);
         stopFlags.put(targetGenerationId, true);
-        chatGenerationStateService.markCancelled(targetGenerationId);
-        LlmProviderRouter.StreamHandle streamHandle = activeStreams.get(targetGenerationId);
+        ScheduledFuture<?> timeoutHandle = activeTimeouts.remove(targetGenerationId);
+        if (timeoutHandle != null) {
+            timeoutHandle.cancel(false);
+        }
+        if (updateSharedState) {
+            chatGenerationStateService.markCancelled(targetGenerationId);
+        }
+        LlmProviderRouter.StreamHandle streamHandle = activeStreams.remove(targetGenerationId);
         if (streamHandle != null) {
             streamHandle.cancel();
         }
@@ -1434,6 +1707,17 @@ public class ChatHandler {
         ));
 
         logger.info("已停止上游流式生成: generationId={}", targetGenerationId);
+    }
+
+    private void publishStopSignalQuietly(String userId, String generationId) {
+        if (redisTemplate == null) {
+            return;
+        }
+        try {
+            redisTemplate.convertAndSend(STOP_PUBSUB_CHANNEL, userId + ":" + generationId);
+        } catch (Exception e) {
+            logger.debug("发布跨节点停止广播失败（单节点仍已在本地生效）: {}", e.getMessage());
+        }
     }
 
     /**
@@ -1550,6 +1834,12 @@ public class ChatHandler {
         }
         if ("TEXT_ONLY".equalsIgnoreCase(retrievalMode)) {
             return "关键词召回";
+        }
+        if (retrievalMode != null && retrievalMode.toUpperCase().contains("RERANK")) {
+            return "双路RRF + 交叉编码精排";
+        }
+        if (retrievalMode != null && retrievalMode.toUpperCase().contains("DYNAMIC_RRF")) {
+            return "双路动态加权RRF召回";
         }
         return "混合召回（语义相关 + 关键词命中）";
     }

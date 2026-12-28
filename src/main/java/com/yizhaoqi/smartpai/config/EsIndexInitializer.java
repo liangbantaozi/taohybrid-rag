@@ -31,6 +31,8 @@ public class EsIndexInitializer implements CommandLineRunner {
 
     private static final Logger logger = LoggerFactory.getLogger(EsIndexInitializer.class);
     private static final String PARENT_CHUNK_ID_FIELD = "parentChunkId";
+    private static final String CONTEXTUAL_TEXT_FIELD = "contextualText";
+    private static final String SECTION_PATH_FIELD = "sectionPath";
 
     @Autowired
     private ElasticsearchClient esClient;
@@ -96,22 +98,48 @@ public class EsIndexInitializer implements CommandLineRunner {
 
     private void ensureParentChunkMapping() throws IOException {
         var mappings = esClient.indices().getMapping(r -> r.index(knowledgeIndexName)).result();
-        List<String> missing = new ArrayList<>();
+        List<String> missingParent = new ArrayList<>();
         for (var entry : mappings.entrySet()) {
-            Property parentChunkId = entry.getValue().mappings().properties().get(PARENT_CHUNK_ID_FIELD);
+            var props = entry.getValue().mappings().properties();
+            Property parentChunkId = props.get(PARENT_CHUNK_ID_FIELD);
             if (parentChunkId == null) {
-                missing.add(entry.getKey());
+                missingParent.add(entry.getKey());
             } else if (!parentChunkId.isLong()) {
                 throw new IllegalStateException("索引 '" + entry.getKey() + "' 的 parentChunkId 字段不是 long 类型");
             }
+
+            if (props.get(CONTEXTUAL_TEXT_FIELD) == null) {
+                Property textProp = props.get("textContent");
+                String idxAnalyzer = (textProp != null && textProp.isText() && textProp.text().analyzer() != null)
+                        ? textProp.text().analyzer()
+                        : "ik_max_word";
+                String srchAnalyzer = (textProp != null && textProp.isText() && textProp.text().searchAnalyzer() != null)
+                        ? textProp.text().searchAnalyzer()
+                        : "ik_smart";
+                var resp = esClient.indices().putMapping(r -> r.index(entry.getKey())
+                        .properties(CONTEXTUAL_TEXT_FIELD, p -> p.text(t -> t
+                                .analyzer(idxAnalyzer)
+                                .searchAnalyzer(srchAnalyzer))));
+                if (resp.acknowledged()) {
+                    logger.info("已为现有索引添加 contextualText 映射 (analyzer={}): {}", idxAnalyzer, entry.getKey());
+                }
+            }
+
+            if (props.get(SECTION_PATH_FIELD) == null) {
+                var resp = esClient.indices().putMapping(r -> r.index(entry.getKey())
+                        .properties(SECTION_PATH_FIELD, p -> p.keyword(k -> k)));
+                if (resp.acknowledged()) {
+                    logger.info("已为现有索引添加 sectionPath 映射: {}", entry.getKey());
+                }
+            }
         }
-        if (!missing.isEmpty()) {
-            var response = esClient.indices().putMapping(r -> r.index(missing)
+        if (!missingParent.isEmpty()) {
+            var response = esClient.indices().putMapping(r -> r.index(missingParent)
                     .properties(PARENT_CHUNK_ID_FIELD, p -> p.long_(field -> field)));
             if (!response.acknowledged()) {
-                throw new IllegalStateException("未收到 parentChunkId 索引映射更新确认: " + missing);
+                throw new IllegalStateException("未收到 parentChunkId 索引映射更新确认: " + missingParent);
             }
-            logger.info("已为现有索引添加 parentChunkId 映射: {}", missing);
+            logger.info("已为现有索引添加 parentChunkId 映射: {}", missingParent);
         }
     }
 

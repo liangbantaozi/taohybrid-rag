@@ -1,30 +1,39 @@
 package com.yizhaoqi.smartpai.service;
 
 import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.query_dsl.Operator;
+import co.elastic.clients.elasticsearch._types.query_dsl.Query;
+import co.elastic.clients.elasticsearch._types.query_dsl.TextQueryType;
 import co.elastic.clients.elasticsearch.core.SearchResponse;
 import com.yizhaoqi.smartpai.client.EmbeddingClient;
+import com.yizhaoqi.smartpai.client.RerankClient;
 import com.yizhaoqi.smartpai.entity.EsDocument;
 import com.yizhaoqi.smartpai.entity.SearchResult;
-import com.yizhaoqi.smartpai.model.User;
 import com.yizhaoqi.smartpai.exception.CustomException;
-import com.yizhaoqi.smartpai.repository.UserRepository;
-import com.yizhaoqi.smartpai.repository.FileUploadRepository;
 import com.yizhaoqi.smartpai.model.FileUpload;
+import com.yizhaoqi.smartpai.model.User;
+import com.yizhaoqi.smartpai.repository.FileUploadRepository;
+import com.yizhaoqi.smartpai.repository.UserRepository;
+import com.yizhaoqi.smartpai.service.chunk.ContextualPrefixBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
-import co.elastic.clients.elasticsearch._types.query_dsl.Operator;
-import co.elastic.clients.elasticsearch._types.query_dsl.Query;
 
-import java.util.Collections;
-import java.util.List;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.Set;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
 import java.util.stream.Collectors;
 
 /**
@@ -58,8 +67,36 @@ public class HybridSearchService {
     @Autowired(required = false)
     private RetrievalContextExpander retrievalContextExpander;
 
+    @Autowired(required = false)
+    private RetrievalCacheService retrievalCacheService;
+
+    @Autowired(required = false)
+    private QueryWeightAnalyzer queryWeightAnalyzer;
+
+    @Autowired(required = false)
+    private RerankClient rerankClient;
+
+    @Autowired(required = false)
+    private ContextualPrefixBuilder contextualPrefixBuilder;
+
+    @Autowired(required = false)
+    @Qualifier("ragIoExecutor")
+    private ThreadPoolTaskExecutor ragIoExecutor;
+
     @Value("${elasticsearch.index-name:knowledge_base}")
     private String knowledgeIndexName;
+
+    @Value("${rag.hybrid.dual-leg-rrf-enabled:true}")
+    private boolean dualLegRrfEnabled = false;
+
+    @Value("${rag.hybrid.candidate-multiplier:5}")
+    private int candidateMultiplier = 5;
+
+    @Value("${rag.hybrid.min-candidates:25}")
+    private int minCandidates = 25;
+
+    @Value("${rerank.candidate-window:25}")
+    private int rerankCandidateWindow = 25;
 
     /**
      * 使用文本匹配和向量相似度进行混合搜索，支持权限过滤
@@ -71,7 +108,284 @@ public class HybridSearchService {
      * @return 搜索结果列表
      */
     public List<SearchResult> searchWithPermission(String query, String userId, int topK) {
+        if (dualLegRrfEnabled) {
+            return executeParallelDynamicRrfSearch(query, userId, topK, true, true);
+        }
         return executeSearchWithPermission(query, userId, topK, true);
+    }
+
+    /**
+     * 生产级双路并行动态加权 RRF + Cross-Encoder 重排主链路。
+     */
+    public List<SearchResult> searchDynamicRrfRerankWithPermission(String query, String userId, int topK) {
+        return executeParallelDynamicRrfSearch(query, userId, topK, true, true);
+    }
+
+    /**
+     * 双路并行动态加权 RRF（关闭重排，用于消融评测或纯 RRF 场景）。
+     */
+    public List<SearchResult> searchDynamicRrfWithPermission(String query, String userId, int topK) {
+        return executeParallelDynamicRrfSearch(query, userId, topK, true, false);
+    }
+
+    private List<SearchResult> executeParallelDynamicRrfSearch(String query,
+                                                               String userId,
+                                                               int topK,
+                                                               boolean expandContext,
+                                                               boolean enableRerank) {
+        int safeTopK = Math.max(1, topK);
+        String userDbId = null;
+        List<String> userEffectiveTags = null;
+        try {
+            userEffectiveTags = getUserEffectiveOrgTags(userId);
+            userDbId = getUserDbId(userId);
+
+            String cacheMode = enableRerank ? "DYNAMIC_RRF_RERANK" : "DYNAMIC_RRF";
+            if (retrievalCacheService != null) {
+                Optional<List<SearchResult>> cached = retrievalCacheService.getSearchResults(
+                        query, userDbId, userEffectiveTags, safeTopK, expandContext, cacheMode);
+                if (cached.isPresent()) {
+                    logger.debug("命中权限隔离检索缓存: mode={}, userId={}, query={}", cacheMode, userId, query);
+                    return cached.get();
+                }
+            }
+
+            int candidateSize = Math.max(
+                    Math.max(safeTopK * Math.max(2, candidateMultiplier), Math.max(safeTopK, minCandidates)),
+                    enableRerank ? Math.max(safeTopK, rerankCandidateWindow) : safeTopK
+            );
+            Query accessFilter = buildAccessFilter(userDbId, userEffectiveTags);
+            Executor ioPool = ragIoExecutor != null ? ragIoExecutor : ForkJoinPool.commonPool();
+
+            final String finalUserId = userId;
+            CompletableFuture<List<CandidateHit>> denseFuture = CompletableFuture.supplyAsync(
+                    () -> searchVectorCandidatesWithFilter(query, finalUserId, accessFilter, candidateSize),
+                    ioPool
+            );
+            CompletableFuture<List<CandidateHit>> bm25Future = CompletableFuture.supplyAsync(
+                    () -> searchConTraBm25CandidatesWithFilter(query, accessFilter, candidateSize),
+                    ioPool
+            );
+
+            CompletableFuture.allOf(denseFuture, bm25Future).join();
+            List<CandidateHit> denseHits = denseFuture.join();
+            List<CandidateHit> bm25Hits = bm25Future.join();
+
+            if (denseHits.isEmpty() && bm25Hits.isEmpty()) {
+                return Collections.emptyList();
+            }
+
+            QueryWeightAnalyzer analyzer = queryWeightAnalyzer != null ? queryWeightAnalyzer : new QueryWeightAnalyzer();
+            QueryWeightAnalyzer.WeightProfile weightProfile = analyzer.analyze(query);
+
+            List<CandidateHit> fusedCandidates = fuseCandidatesByWeightedRrf(denseHits, bm25Hits, weightProfile);
+            int window = enableRerank
+                    ? Math.min(fusedCandidates.size(), Math.max(safeTopK, rerankCandidateWindow))
+                    : Math.min(fusedCandidates.size(), safeTopK);
+            List<CandidateHit> topWindow = new ArrayList<>(fusedCandidates.subList(0, window));
+
+            List<SearchResult> windowResults = topWindow.stream().map(CandidateHit::result).toList();
+            attachFileNames(windowResults);
+
+            List<SearchResult> selectedResults;
+            if (enableRerank && rerankClient != null && rerankClient.isOperational() && topWindow.size() > 1) {
+                ContextualPrefixBuilder prefixBuilder = contextualPrefixBuilder != null
+                        ? contextualPrefixBuilder
+                        : new ContextualPrefixBuilder();
+                List<String> rerankDocs = topWindow.stream()
+                        .map(hit -> resolveConTraTextForRerank(hit, prefixBuilder))
+                        .toList();
+                Optional<List<RerankClient.RerankScore>> reranked = rerankClient.rerank(query, rerankDocs, safeTopK);
+                if (reranked.isPresent() && !reranked.get().isEmpty()) {
+                    selectedResults = new ArrayList<>(reranked.get().size());
+                    for (RerankClient.RerankScore item : reranked.get()) {
+                        SearchResult candidate = topWindow.get(item.index()).result();
+                        candidate.setScore(item.relevanceScore());
+                        candidate.setRetrievalMode("HYBRID_RRF_RERANK");
+                        selectedResults.add(candidate);
+                    }
+                } else {
+                    selectedResults = windowResults.subList(0, Math.min(safeTopK, windowResults.size()));
+                }
+            } else {
+                selectedResults = windowResults.subList(0, Math.min(safeTopK, windowResults.size()));
+            }
+
+            List<SearchResult> finalResults = expandContext
+                    ? expandResultsIfAvailable(selectedResults, userDbId, userEffectiveTags)
+                    : selectedResults;
+
+            if (retrievalCacheService != null) {
+                retrievalCacheService.putSearchResults(
+                        query, userDbId, userEffectiveTags, safeTopK, expandContext, cacheMode, finalResults);
+            }
+            return finalResults;
+        } catch (Exception e) {
+            logger.error("并行双路动态 RRF 检索异常，回退权限文本检索: userId={}, query={}", userId, query, e);
+            try {
+                String fallbackUserDbId = userDbId != null ? userDbId : getUserDbId(userId);
+                List<String> fallbackTags = userEffectiveTags != null ? userEffectiveTags : getUserEffectiveOrgTags(userId);
+                List<SearchResult> fallbackResults = textOnlySearchWithPermission(query, fallbackUserDbId, fallbackTags, safeTopK);
+                return expandContext
+                        ? expandResultsIfAvailable(fallbackResults, fallbackUserDbId, fallbackTags)
+                        : fallbackResults;
+            } catch (Exception fallbackEx) {
+                logger.error("后备文本检索亦失败", fallbackEx);
+                return Collections.emptyList();
+            }
+        }
+    }
+
+    private Query buildAccessFilter(String userDbId, List<String> userEffectiveTags) {
+        return Query.of(f -> f.bool(bf -> bf
+                .should(s1 -> s1.term(t -> t.field("userId").value(userDbId)))
+                .should(s2 -> s2.term(t -> t.field("public").value(true)))
+                .should(s3 -> {
+                    if (userEffectiveTags == null || userEffectiveTags.isEmpty()) {
+                        return s3.matchNone(mn -> mn);
+                    } else if (userEffectiveTags.size() == 1) {
+                        return s3.term(t -> t.field("orgTag").value(userEffectiveTags.get(0)));
+                    }
+                    return s3.bool(inner -> {
+                        userEffectiveTags.forEach(tag -> inner.should(sh -> sh.term(t -> t.field("orgTag").value(tag))));
+                        return inner;
+                    });
+                })
+        ));
+    }
+
+    private List<CandidateHit> searchVectorCandidatesWithFilter(String query,
+                                                                String userId,
+                                                                Query accessFilter,
+                                                                int candidateSize) {
+        try {
+            List<Float> queryVector = embedToVectorList(query, userId);
+            if (queryVector == null || queryVector.isEmpty()) {
+                return Collections.emptyList();
+            }
+            int numCandidates = Math.max(candidateSize * 4, 100);
+            SearchResponse<EsDocument> response = esClient.search(s -> s
+                    .index(knowledgeIndexName)
+                    .knn(kn -> kn
+                            .field("vector")
+                            .queryVector(queryVector)
+                            .k(candidateSize)
+                            .numCandidates(numCandidates)
+                            .filter(accessFilter)
+                    )
+                    .size(candidateSize), EsDocument.class);
+
+            return response.hits().hits().stream()
+                    .filter(hit -> hit.source() != null)
+                    .map(hit -> toCandidateHit(hit.source(), hit.score(), "VECTOR"))
+                    .toList();
+        } catch (Exception e) {
+            logger.warn("并行向量召回路异常，自动由 BM25 路兜底: {}", e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private List<CandidateHit> searchConTraBm25CandidatesWithFilter(String query,
+                                                                    Query accessFilter,
+                                                                    int candidateSize) {
+        try {
+            SearchResponse<EsDocument> response = esClient.search(s -> s
+                    .index(knowledgeIndexName)
+                    .query(q -> q.bool(b -> b
+                            .must(m -> m.multiMatch(mm -> mm
+                                    .query(query)
+                                    .fields("contextualText^1.2", "textContent^1.0")
+                                    .type(TextQueryType.BestFields)
+                            ))
+                            .filter(accessFilter)
+                    ))
+                    .size(candidateSize), EsDocument.class);
+
+            return response.hits().hits().stream()
+                    .filter(hit -> hit.source() != null)
+                    .map(hit -> toCandidateHit(hit.source(), hit.score(), "TEXT_ONLY"))
+                    .toList();
+        } catch (Exception e) {
+            logger.warn("并行 BM25 召回路异常，自动由向量路兜底: {}", e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private CandidateHit toCandidateHit(EsDocument doc, Double score, String mode) {
+        SearchResult sr = new SearchResult(
+                doc.getFileMd5(),
+                doc.getChunkId(),
+                doc.getTextContent(),
+                score,
+                doc.getUserId(),
+                doc.getOrgTag(),
+                doc.isPublic(),
+                null,
+                doc.getPageNumber(),
+                doc.getAnchorText(),
+                mode,
+                doc.getTextContent(),
+                doc.getParentChunkId()
+        );
+        return new CandidateHit(sr, doc.getContextualText(), doc.getSectionPath());
+    }
+
+    List<CandidateHit> fuseCandidatesByWeightedRrf(List<CandidateHit> denseHits,
+                                                   List<CandidateHit> bm25Hits,
+                                                   QueryWeightAnalyzer.WeightProfile profile) {
+        Map<String, CandidateHit> candidates = new LinkedHashMap<>();
+        Map<String, Double> scores = new LinkedHashMap<>();
+        double denseW = profile != null ? profile.denseWeight() : 0.5d;
+        double bm25W = profile != null ? profile.bm25Weight() : 0.5d;
+
+        addWeightedRrfScores(candidates, scores, denseHits, denseW);
+        addWeightedRrfScores(candidates, scores, bm25Hits, bm25W);
+
+        return candidates.entrySet().stream()
+                .map(entry -> {
+                    CandidateHit hit = entry.getValue();
+                    hit.result().setScore(scores.get(entry.getKey()));
+                    hit.result().setRetrievalMode("HYBRID_DYNAMIC_RRF");
+                    return hit;
+                })
+                .sorted((left, right) -> Double.compare(right.result().getScore(), left.result().getScore()))
+                .toList();
+    }
+
+    private void addWeightedRrfScores(Map<String, CandidateHit> candidates,
+                                      Map<String, Double> scores,
+                                      List<CandidateHit> hits,
+                                      double weight) {
+        if (hits == null || hits.isEmpty() || weight <= 0d) {
+            return;
+        }
+        for (int index = 0; index < hits.size(); index++) {
+            CandidateHit hit = hits.get(index);
+            if (hit == null || hit.result() == null || hit.result().getFileMd5() == null) {
+                continue;
+            }
+            String key = hit.result().getFileMd5() + ":" + hit.result().getChunkId();
+            candidates.putIfAbsent(key, hit);
+            scores.merge(key, weight / (RRF_RANK_CONSTANT + index + 1), Double::sum);
+        }
+    }
+
+    private String resolveConTraTextForRerank(CandidateHit hit, ContextualPrefixBuilder prefixBuilder) {
+        if (hit.contextualText() != null && !hit.contextualText().isBlank()) {
+            return hit.contextualText();
+        }
+        SearchResult r = hit.result();
+        String raw = r.getMatchedChunkText() != null ? r.getMatchedChunkText() : r.getTextContent();
+        return prefixBuilder.buildContextualText(
+                r.getFileName(),
+                hit.sectionPath(),
+                null,
+                r.getPageNumber(),
+                raw
+        );
+    }
+
+    record CandidateHit(SearchResult result, String contextualText, String sectionPath) {
     }
 
     private List<SearchResult> executeSearchWithPermission(String query, String userId, int topK, boolean expandContext) {
@@ -270,7 +584,25 @@ public class HybridSearchService {
 
     /** Returns the best chunk per source file for document-level retrieval evaluation. */
     public List<SearchResult> searchDistinctFilesWithPermission(String query, String userId, int topK) {
+        if (dualLegRrfEnabled) {
+            return distinctByFileMd5(executeParallelDynamicRrfSearch(query, userId, evaluationCandidateSize(topK), false, true), topK);
+        }
         return distinctByFileMd5(executeSearchWithPermission(query, userId, evaluationCandidateSize(topK), false), topK);
+    }
+
+    /** Legacy single-request rescore hybrid baseline for side-by-side ablation evaluation. */
+    public List<SearchResult> searchLegacyHybridDistinctFilesWithPermission(String query, String userId, int topK) {
+        return distinctByFileMd5(executeSearchWithPermission(query, userId, evaluationCandidateSize(topK), false), topK);
+    }
+
+    /** Parallel dual-leg dynamic weighted RRF without Cross-Encoder reranking. */
+    public List<SearchResult> searchDynamicRrfDistinctFilesWithPermission(String query, String userId, int topK) {
+        return distinctByFileMd5(executeParallelDynamicRrfSearch(query, userId, evaluationCandidateSize(topK), false, false), topK);
+    }
+
+    /** Parallel dual-leg dynamic weighted RRF + Cross-Encoder reranking. */
+    public List<SearchResult> searchDynamicRrfRerankDistinctFilesWithPermission(String query, String userId, int topK) {
+        return distinctByFileMd5(executeParallelDynamicRrfSearch(query, userId, evaluationCandidateSize(topK), false, true), topK);
     }
 
     /** Returns the best BM25 chunk per source file for document-level retrieval evaluation. */
@@ -542,24 +874,45 @@ public class HybridSearchService {
     }
 
     /**
-     * 生成查询向量，返回 List<Float>，失败时返回 null
+     * 生成查询向量，支持 SingleFlight 并发去重与 Redis Query 向量缓存，失败时返回 null
      */
     private List<Float> embedToVectorList(String text, String requesterId) {
         try {
-            List<float[]> vecs = embeddingClient.embed(List.of(text), requesterId, EmbeddingClient.UsageType.QUERY);
-            if (vecs == null || vecs.isEmpty()) {
-                logger.warn("生成的向量为空");
-                return null;
+            if (retrievalCacheService != null) {
+                String modelVer = safeCurrentModelVersion();
+                return retrievalCacheService.getOrComputeQueryVector(
+                        text,
+                        modelVer,
+                        () -> computeRawQueryVector(text, requesterId)
+                );
             }
-            float[] raw = vecs.get(0);
-            List<Float> list = new ArrayList<>(raw.length);
-            for (float v : raw) {
-                list.add(v);
-            }
-            return list;
+            return computeRawQueryVector(text, requesterId);
         } catch (Exception e) {
             logger.error("生成向量失败", e);
             return null;
+        }
+    }
+
+    private List<Float> computeRawQueryVector(String text, String requesterId) {
+        List<float[]> vecs = embeddingClient.embed(List.of(text), requesterId, EmbeddingClient.UsageType.QUERY);
+        if (vecs == null || vecs.isEmpty()) {
+            logger.warn("生成的向量为空");
+            return null;
+        }
+        float[] raw = vecs.get(0);
+        List<Float> list = new ArrayList<>(raw.length);
+        for (float v : raw) {
+            list.add(v);
+        }
+        return list;
+    }
+
+    private String safeCurrentModelVersion() {
+        try {
+            String ver = embeddingClient.currentModelVersion();
+            return (ver == null || ver.isBlank()) ? "default" : ver;
+        } catch (Exception ignored) {
+            return "default";
         }
     }
     
